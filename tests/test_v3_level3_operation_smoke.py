@@ -1,4 +1,5 @@
 from base64 import b64encode
+from collections import OrderedDict
 from contextlib import closing, contextmanager
 from hashlib import sha512
 import json
@@ -53,6 +54,9 @@ class OperationCoverageTests(TestCase):
                 state._event = Mock()
                 state.journal, state.research, state.assets = journal, research, assets
                 state.next_timing_pair = 1
+                state.paired_timing, state.left, state.calls = True, None, None
+                state.kernel_pages = OrderedDict()
+                state.reservations = {'develop_measure': 100}
                 chosen = SimpleNamespace(engine=engine.digest,build='build')
                 state.qualified, state.engines = {engine.digest:chosen}, {engine.digest:engine}
                 state.measurements = {(engine.digest,'build'):True}

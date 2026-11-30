@@ -12,6 +12,7 @@ import stat
 
 PAGE_BYTES = 48 * 1024  # fits the authenticated Worker's 128 KiB JSON envelope
 KERNEL_PAGE = 20
+LIST_PAGE = 48
 WRITE_PAGE_BYTES = 192 * 1024
 
 
@@ -22,6 +23,22 @@ def _identity(st):
 def _check(ok, reason):
     if not ok:
         raise ValueError(reason)
+
+
+def validate_artifact_query(view, identity=None, offset=0, limit=None):
+    limits = {'list': LIST_PAGE, 'read': PAGE_BYTES, 'kernels': KERNEL_PAGE}
+    _check(type(view) is str and view in limits, 'artifact view must be list, read, or kernels')
+    _check(type(offset) is int and 0 <= offset <= (1 << 63) - max(limits.values()),
+           'artifact offset must be a nonnegative integer within signed 64-bit paging range')
+    if view == 'list':
+        _check(identity is None, 'list does not take an artifact identity')
+    else:
+        _check(type(identity) is str and re.fullmatch('[0-9a-f]{64}', identity) is not None,
+               'read and kernels require a published artifact SHA-256')
+    maximum = limits[view]
+    _check(limit is None or type(limit) is int and 1 <= limit <= maximum,
+           f'{view} limit must be an integer from 1 to {maximum}')
+    return identity, offset, maximum if limit is None else limit
 
 
 class DevelopmentArtifacts:
@@ -71,20 +88,17 @@ class DevelopmentArtifacts:
         return pin
 
     def query(self, view, identity=None, offset=0, limit=None):
-        _check(type(offset) is int and offset>=0, 'invalid artifact offset')
+        identity, offset, count = validate_artifact_query(view, identity, offset, limit)
         if view == 'list':
-            _check(identity is None, 'list does not take an artifact identity')
-            count = self._count(limit, 48)
             items = sorted((entry[3] for entry in self.files.values()), key=lambda v:v['identity'])
             rows = items[offset:offset+count]
             return dict(items=rows, next_offset=offset+len(rows) if offset+len(rows)<len(items) else None)
-        _check(type(identity) is str and identity in self.files, 'unpublished artifact identity')
+        _check(identity in self.files, 'unpublished artifact identity')
         path, path_stamp, handle_stamp, metadata = self.files[identity]
         current = path.lstat()
         _check(_identity(current) == path_stamp and stat.S_ISREG(current.st_mode),
                'published artifact changed')
         if view == 'read':
-            count = self._count(limit, PAGE_BYTES)
             size = metadata['bytes']
             _check(offset<=size, 'artifact offset beyond end')
             with path.open('rb') as stream:
@@ -97,7 +111,6 @@ class DevelopmentArtifacts:
             return dict(identity=identity, offset=offset, bytes=size, data_b64=b64encode(data).decode('ascii'),
                         chunk_sha256=sha256(data).hexdigest(), next_offset=end if end<size else None)
         _check(view == 'kernels' and metadata['kind']=='nsys_sqlite', 'kernel query needs a published Nsight SQLite trace')
-        count = self._count(limit, KERNEL_PAGE)
         # The query is fixed; a caller cannot attach a database or address a host path.
         with closing(sqlite3.connect(path.as_uri()+'?mode=ro&immutable=1', uri=True)) as db:
             db.execute('PRAGMA trusted_schema=OFF')
@@ -116,14 +129,6 @@ class DevelopmentArtifacts:
         return dict(identity=identity, offset=offset,
                     kernels=[dict(name=name, calls=calls, device_ns=ns) for name,calls,ns in rows[:count]],
                     next_offset=offset+count if len(rows)>count else None)
-
-    @staticmethod
-    def _count(value, maximum):
-        if value is None:
-            return maximum
-        _check(type(value) is int and 1<=value<=maximum, 'invalid artifact page size')
-        return value
-
 
 class HarnessAssets:
     """Run-local, content-addressed guest assets. Only verified complete files are exposed."""

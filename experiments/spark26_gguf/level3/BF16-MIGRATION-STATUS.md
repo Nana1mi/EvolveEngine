@@ -109,3 +109,9 @@ Both approval plans passed `launch_live.py` audit-only verification (`{"admitted
     --archive <path\to\sglang.tar.gz> `
     --tokenizer <path\to\deepseek-flash-offline-tokenizer>
   ```
+
+## 8. Controller-only runtime hardening (2026-11-30)
+
+- WorkBuddy v2 now uses a 300 s upstream progress-idle window rather than a 1,800 s socket-only wait. After the response opens, SSE comments, empty frames and partial lines do not extend the progress deadline; a stalled response is closed and classified `upstream_transport/sse_data_idle_timeout`. The lease still verifies the complete response before forwarding it to Pi. The 900 s Pi/relay idle limits are unchanged, so a long response that continues making progress can still outlast Pi's wait window.
+- Timeout recovery keys off the last request and Pi's terminal timeout, not historical guest errors. The late-response path still requires settled usage, clean teardown and no pending delivery. Background RPC admission checks both arms before accepting paired work; upload validation failures retain the logical tool name. Read-only artifact work can proceed while the GPU is busy.
+- The v2 admission command above is historical. Use a newly audited local plan pinning the changed controller, config and guest runtime. Keep the existing qualified remote Worker manifest and evidence; a new launch needs a fresh Worker report/spool name, not a replacement of the old receipts. Reuse the saved checkpoint only after validating its export and requalifying the seed at startup. This change does not alter the scoring profile, the P95 ITL guardrail, or the prior calibration.

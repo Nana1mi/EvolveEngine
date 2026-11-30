@@ -153,8 +153,14 @@ def _run_pi(run, timeout, report, relay, *, trace_recorder=None, segment=0):
                             call_sha256=digest(tool_id.encode()) if isinstance(tool_id,str) else None))
                     if event == 'tool_execution_end':
                         report['pi_tool_executions'].append(dict(name=name, error=row.get('isError')))
-                if event == 'message_end' and isinstance(row.get('message'),dict) and row['message'].get('stopReason') == 'error':
-                    report['pi_errors'] += 1
+                if event == 'message_end' and isinstance(message := row.get('message'), dict):
+                    if message.get('stopReason') == 'error':
+                        report['pi_errors'] += 1
+                    if message.get('role') == 'assistant':
+                        report['pi_request_timed_out'] = (
+                            message.get('stopReason') == 'error'
+                            and message.get('errorMessage') == 'Request timed out.: This operation was aborted (20)'
+                        )
                 if trace_recorder is not None:
                     trace_recorder.record_pi_event(segment=segment, utc_ns=stamp, row=row)
 

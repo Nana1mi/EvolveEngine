@@ -245,7 +245,10 @@ class ExplorationAccountingTests(TestCase):
         lease = dict(node_ms=None, jobs=None, max_per_op={})
         admission = (plan, config, limits, {}, {}, lease, {'pin': 'a'*64}, None)
         wire = b'offline request fixture'
-        upstream_reply = [b'data: offline fixture\n']
+        class Reply(list):
+            fp = SimpleNamespace(raw=SimpleNamespace(_sock=object()))
+
+        upstream_reply = Reply([b'data: offline fixture\n'])
 
         @contextmanager
         def connect_worker(*args, **kwargs):
@@ -277,6 +280,7 @@ class ExplorationAccountingTests(TestCase):
         with (TemporaryDirectory() as tmp,
               patch.dict(os.environ, {'DEEPSEEK_API_KEY': 'offline-fixture'}),
               patch.object(launch_live, 'audit', return_value=admission),
+              patch.object(launch_live, 'check_provider_balance'),
               patch.object(launch_live.SourceContract, 'acquire_spark26_e0', return_value=object()),
               patch.object(launch_live.cfg.narrow, 'PublicPromptCounter', return_value=object()),
               patch.object(launch_live.cfg, 'provider_transport', return_value=send_to_upstream),

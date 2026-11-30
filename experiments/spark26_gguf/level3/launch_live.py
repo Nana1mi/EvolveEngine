@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from dataclasses import asdict
 from decimal import Decimal
 from getpass import getpass
+from http.client import HTTPException
 import json
 from math import isfinite
 import os
@@ -13,6 +14,7 @@ import re
 from sqlite3 import Error as SqliteError
 import sys
 from time import monotonic, time_ns
+from urllib.error import HTTPError
 
 # Reuse the pinned relay, tokenizer and profile exercised with real Pi.
 from pi_runtime import PACKAGE_LOCK, ROOT, PI, cfg, profile_and_runtime
@@ -752,8 +754,37 @@ def load_seed(request, contract, runtime):
                       research_identities=saved.get('research_identities', []))
 
 
+def check_provider_balance(provider):
+    try:
+        with provider.request('/user/balance', timeout=10) as response:
+            raw = response.read(4097)
+        report = json.loads(raw) if len(raw) <= 4096 else None
+    except HTTPError as exc:
+        status = exc.code
+        exc.close()
+        if status == 402:
+            raise ValueError('DeepSeek account balance unavailable (HTTP 402). Check the provider balance before retrying.') from None
+        if status in (401, 403):
+            raise ValueError(f'DeepSeek balance preflight rejected the credential (HTTP {status}).') from None
+        detail = f'HTTP {status}'
+    except (OSError, HTTPException, ValueError) as exc:
+        detail = type(exc).__name__
+    else:
+        available = report.get('is_available') if isinstance(report, dict) else None
+        need(available is not False, 'DeepSeek account balance unavailable. Check the provider balance before retrying.')
+        if available is True:
+            return
+        detail = 'unexpected response schema'
+    print(f'Level 3 warning: DeepSeek balance preflight inconclusive ({detail}); proceeding.',
+          file=sys.stderr, flush=True)
+
+
 def execute(output, approval, archive, tokenizer, corpus_path, credential, *, config_path=None):
     plan, config, limits, profile, runtime, lease, worker_args, holdout = audit(approval, config_path=config_path)
+    need(bool(os.environ.get('DEEPSEEK_API_KEY')), 'missing trusted host provider credential')
+    provider = Provider('https://api.deepseek.com', 'deepseek-flash', 'DEEPSEEK_API_KEY', 'DeepSeek-V4.1-Flash-1017',
+                        limits.per_turn_output, fingerprint=cfg.narrow.FINGERPRINT)
+    check_provider_balance(provider)
     contract = (SourceContract.acquire_spark26_bf16_e0(archive)
                 if config.get('weight_audit') == weights.BF16_POLICY
                 else SourceContract.acquire_spark26_e0(archive, ROOT))
@@ -761,7 +792,6 @@ def execute(output, approval, archive, tokenizer, corpus_path, credential, *, co
     counter = cfg.narrow.PublicPromptCounter(tokenizer)
     need((corpus_path is not None) == (plan['corpus_sha256'] is not None), 'optional corpus differs from authorization')
     corpus = PublicCorpus(corpus_path, plan['corpus_sha256'], e0_archive=archive) if corpus_path else None
-    need(bool(os.environ.get('DEEPSEEK_API_KEY')), 'missing trusted host provider credential')
     launch_dir = output.resolve()
     launch_dir.mkdir(exist_ok=False)
     approval_path = Path(approval['path'])
@@ -776,8 +806,6 @@ def execute(output, approval, archive, tokenizer, corpus_path, credential, *, co
           holdout_review_sha256=holdout[1] if holdout else None, scope=plan['scope'],
           full_acceptance=holdout is not None, **({'business_scoring': business.resolve_policy(scoring)} if scoring else {}),
           **({'seed_engine': seed.digest} if seed is not None else {})))
-    provider = Provider('https://api.deepseek.com', 'deepseek-flash', 'DEEPSEEK_API_KEY', 'DeepSeek-V4.1-Flash-1017',
-                        limits.per_turn_output, fingerprint=cfg.narrow.FINGERPRINT)
     research = WebResearch(provider, launch_dir/'web-research', corpus) if config.get('research') == OPEN_RESEARCH else corpus
     transport = config['transport']
     upstream = cfg.provider_transport(provider, transport['upstream_idle_seconds'])
@@ -814,7 +842,9 @@ def execute(output, approval, archive, tokenizer, corpus_path, credential, *, co
             marker = launch_dir/'deepseek-started.json'
             if not marker.exists():
                 write(marker, dict(started_utc=cfg.utc_now(), upstream_sha256=digest(wire), scope=plan['scope']))
-            yield observed_stream(response, directory/'stream-progress.json', attempt)
+            frames = observed_stream(response, directory/'stream-progress.json', attempt)
+            with cfg.DataIdleStream(response, min(timeout, transport['upstream_idle_seconds']), frames=frames) as stream:
+                yield stream
 
     def lease_factory(active_limits, segment, fragments):
         current_segment[0] = segment

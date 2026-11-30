@@ -35,7 +35,7 @@ STATUSES = frozenset('''built valid observed violation insufficient_evidence bui
     candidate_server_reported_not_verified not_run pass fail active settled reserved
     confirmed rejected succeeded cancelled admitted ready registered imported started
     complete tool_calls stop length content_filter generation_truncated upstream_transport
-    upstream_http_error usage_uncertain input_reservation_rejected request_rejected
+    upstream_http_error upstream_verification usage_uncertain input_reservation_rejected request_rejected
     worker_transport agent_delivery runtime_failure process_exit launcher_failed
     exhausted consecutive_failures lease_overrun wall_clock resource_exhausted
     repeated_failure_paused infrastructure_repair worker_fault operator_pause operator_pause_after_segment unplanned_outage
@@ -44,7 +44,7 @@ STATUSES = frozenset('''built valid observed violation insufficient_evidence bui
 FAILURES = STATUSES & frozenset('''violation insufficient_evidence build_failed cleanup_uncertain
     timeout timed_out uncertain output_replay_mismatch timed_output_mismatch workload_drift
     incomplete_non_scoring insufficient_budget generation_truncated length upstream_transport
-    upstream_http_error usage_uncertain input_reservation_rejected request_rejected
+    upstream_http_error upstream_verification usage_uncertain input_reservation_rejected request_rejected
     failed_or_interrupted operator_interrupted runtime_failure process_exit launcher_failed
     lease_overrun wall_clock resource_exhausted rejected repeated_failure_paused context_generation_window
     network_failure guest_failure worker_failure worker_uncertain regression'''.split())

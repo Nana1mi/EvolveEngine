@@ -4,7 +4,7 @@ import json
 import unittest
 from urllib.error import HTTPError
 
-from evolveengine.v3_provider import GENERATION_TRUNCATED, LeaseError, Limits, MaxLease
+from evolveengine.v3_provider import GENERATION_TRUNCATED, SSE_EOF_BEFORE_DONE, LeaseError, Limits, MaxLease
 from evolveengine.v3_runner import Gateway
 
 MODEL='deepseek-flash'
@@ -41,6 +41,20 @@ def checker(responses,**kwargs):
 
 
 class MaxProtocol(unittest.TestCase):
+    def test_latest_rejection_is_independent_of_the_bounded_history(self):
+        lease,_ = checker([sse()])
+        for _ in range(35):
+            with self.assertRaises(LeaseError):
+                lease.exchange(b'invalid json')
+        self.assertEqual(len(lease.rejections),32)
+        self.assertIsNot(lease.latest_rejection, lease.rejections[-1])
+        lease.exchange(req())
+        self.assertIsNone(lease.latest_rejection)
+        with self.assertRaises(LeaseError):
+            lease.exchange(b'invalid json')
+        self.assertEqual(lease.latest_rejection['metered_turns'],1)
+        self.assertEqual(lease.rejections[-1]['metered_turns'],0)
+
     def test_forward_max_and_exact_replay_without_double_count(self):
         first,second=sse(tool=True),sse();l,calls=checker([first,second]);self.assertEqual(l.exchange(req()),first)
         a=dict(role='assistant',content='',reasoning_content=REASON,tool_calls=[dict(id='cid',type='function',function=dict(name='read',arguments='{}'))]); tool=dict(role='tool',tool_call_id='cid',content='7')
@@ -124,6 +138,9 @@ class MaxProtocol(unittest.TestCase):
                 self.assertEqual((l.spent_input,l.spent_output),(item['input_bound'],16))
                 self.assertEqual(l.rows[0]['usage'],'uncertain_charged_reservation');self.assertTrue(l.poisoned)
                 self.assertNotIn('PRIVATE',json.dumps([l.rows,l.rejections]))
+                if label == 'upstream_verification':
+                    self.assertEqual(item['verification_code'], 'sse_invalid_json')
+                    self.assertEqual(l.rows[0]['verification_code'], 'sse_invalid_json')
 
     def test_incomplete_sse_consumes_reservation_and_prevents_retry(self):
         l,calls=checker([sse().replace(b'data: [DONE]\n\n',b'')]);
@@ -132,11 +149,34 @@ class MaxProtocol(unittest.TestCase):
         self.assertEqual(len(calls),1)
         self.assertEqual(l.rows[0]['usage'],'uncertain_charged_reservation')
         self.assertEqual(l.spent_output,16)
+        self.assertEqual(l.rejections[0]['verification_code'], SSE_EOF_BEFORE_DONE)
+        self.assertEqual(l.rows[0]['verification_code'], SSE_EOF_BEFORE_DONE)
+        self.assertEqual(l.seen_ids, {})
+
+    def test_terminal_or_identity_violations_have_distinct_codes(self):
+        done = b'data: [DONE]\n\n'
+        cases = (
+            (event(delta=dict(content='partial')) + done, 'sse_invalid_completion'),
+            (sse(end='unexpected').removesuffix(done), 'sse_invalid_completion'),
+            (sse(usage=None), 'missing_usage'),
+            (sse(model='unexpected').removesuffix(done), 'provider_identity_mismatch'),
+            (sse(usage=dict(STATS, completion_tokens=17, total_tokens=32)).removesuffix(done),
+             'incomplete_usage_overrun'),
+        )
+        for body, expected in cases:
+            with self.subTest(expected=expected):
+                lease, calls = checker([body])
+                with self.assertRaises(LeaseError):
+                    lease.exchange(req())
+                self.assertEqual(len(calls), 1)
+                self.assertTrue(lease.poisoned)
+                self.assertEqual(lease.rejections[0]['verification_code'], expected)
 
     def test_version_drift_records_returned_usage_once(self):
         l,calls=checker([sse(model='unexpected')]);
         with self.assertRaises(LeaseError):l.exchange(req())
         self.assertEqual(l.spent_output,9);self.assertEqual(l.rows[0]['usage'],'settled');self.assertTrue(l.poisoned)
+        self.assertEqual(l.rejections[0]['verification_code'], 'provider_identity_mismatch')
 
     def test_length_and_reasoning_usage_validation(self):
         l,c=checker([sse(end='length')]);l.exchange(req());self.assertEqual(l.rows[0]['result'],GENERATION_TRUNCATED);self.assertTrue(l.poisoned)

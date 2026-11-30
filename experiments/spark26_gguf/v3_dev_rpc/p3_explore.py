@@ -6,12 +6,14 @@ from pathlib import Path
 import os
 import re
 import sys
-from threading import Lock
+from socket import SHUT_RDWR
+from threading import Condition, Lock, Thread
+from time import monotonic
 from unittest.mock import patch
 
 import p3_narrow as narrow
 from p3_narrow import p3, node_client
-from evolveengine.v3_provider import LeaseError, MeteredLimits
+from evolveengine.v3_provider import LeaseError, MeteredLimits, StreamDataTimeout
 from evolveengine.v3_runner import LONG_MODEL_OUTPUT, LONG_MODEL_REQUEST
 
 CONFIG = p3.HERE / 'exploration.json'
@@ -240,7 +242,7 @@ class ExplorationLease(narrow.NarrowLease):
         self.attempts += 1
         prefix = f'{self.attempts:04}'
         start = utc_now()
-        rows, rejections = len(self.rows), len(self.rejections)
+        rows = len(self.rows)
         self._last_sse_bytes = None
         p3.write_once(self.directory / f'{prefix}-start.json', dict(attempt=self.attempts, started_utc=start))
         try:
@@ -248,7 +250,7 @@ class ExplorationLease(narrow.NarrowLease):
         finally:
             ended = utc_now()
             settled = self.rows[rows] if len(self.rows) > rows else None
-            rej = self.rejections[rejections] if len(self.rejections) > rejections else None
+            rej = self.latest_rejection
             p3.write_once(self.directory / f'{prefix}-result.json', dict(
                 attempt=self.attempts, started_utc=start, ended_utc=ended,
                 usage=settled, estimated_rmb=estimate_rmb(settled),
@@ -284,6 +286,67 @@ def run(source, output, config, limits, counter, transport, worker):
     report['api_cost_budget'] = api_cost.snapshot()
     p3.write_once(output/'api-cost-budget.json', report['api_cost_budget'])
     return report
+
+
+class DataIdleStream:
+    """Interrupt the HTTP body read even if comments or incomplete lines keep TCP active."""
+    def __init__(self, response, idle_seconds, *, frames=None):
+        self.frames = response if frames is None else frames
+        self.idle_seconds = idle_seconds
+        # Provider.request returns urllib's CPython HTTPResponse. Capture its socket
+        # before EOF clears fp. Shutdown only this response's dedicated connection.
+        self.socket = getattr(getattr(getattr(response, 'fp', None), 'raw', None), '_sock', None)
+        if self.socket is None:
+            raise RuntimeError('SSE data-idle watchdog requires the HTTP response socket')
+        self.condition = Condition()
+        self.closed = self.expired = False
+        self.thread = Thread(target=self._watch, name='ee-sse-data-idle', daemon=True)
+
+    def __enter__(self):
+        self.deadline = monotonic() + self.idle_seconds
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_):
+        with self.condition:
+            self.closed = True
+            self.condition.notify()
+        self.thread.join()
+
+    def _watch(self):
+        with self.condition:
+            while not self.closed:
+                left = self.deadline - monotonic()
+                if left <= 0:
+                    self.expired = True
+                    break
+                self.condition.wait(left)
+            else:
+                return
+        try:
+            self.socket.shutdown(SHUT_RDWR)
+        except OSError:
+            pass  # EOF may have closed the socket concurrently.
+
+    def _check(self):
+        if self.expired or monotonic() >= self.deadline:
+            raise StreamDataTimeout('no substantive SSE data before idle deadline')
+
+    def mark_sse_progress(self):
+        with self.condition:
+            self._check()
+            self.deadline = monotonic() + self.idle_seconds
+            self.condition.notify()
+
+    def __iter__(self):
+        try:
+            for line in self.frames:
+                self._check()
+                yield line
+        except Exception:
+            self._check()  # Socket shutdown can surface as a low-level HTTP error.
+            raise
+        self._check()  # It can also look like EOF.
 
 
 def provider_transport(provider, idle_seconds):

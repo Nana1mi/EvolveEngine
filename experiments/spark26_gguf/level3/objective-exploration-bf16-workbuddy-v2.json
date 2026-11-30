@@ -24,7 +24,7 @@
   },
   "transport": {
     "request_bytes": 16777216,
-    "upstream_idle_seconds": 1800,
+    "upstream_idle_seconds": 300,
     "relay_socket_idle_seconds": 900
   },
   "accounting": {

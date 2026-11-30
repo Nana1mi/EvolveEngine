@@ -1,9 +1,17 @@
 """Offline unit tests for Level 3 BF16 deployment, weight audit, controls, and prompts."""
+from contextlib import contextmanager, redirect_stderr
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO, StringIO
 from pathlib import Path
 import json
+import os
 import sys
 import tempfile
+from threading import Event, Thread
+from time import monotonic
 import unittest
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError, URLError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'experiments/spark26_gguf/level3'))
 
@@ -19,7 +27,161 @@ from evolveengine.v3_level3_deploy import (
 )
 from evolveengine import v3_level3_weight_audit as weights
 from evolveengine.v3_level3_source import SourceContract
+from evolveengine.v3_provider import MODEL, THINK, SSE_DATA_IDLE_TIMEOUT, LeaseError, Limits, MaxLease
 from experiments.spark26_gguf.level3 import bf16_controls, launch_live
+
+
+class BalancePreflightTests(unittest.TestCase):
+    def test_definitive_balance_rejection_precedes_worker_dispatch_and_approval_claim(self):
+        for response in (BytesIO(b'{"is_available":false}'), None):
+            with self.subTest(balance_response=response is not None), tempfile.TemporaryDirectory() as td:
+                provider = Mock()
+                if response is None:
+                    provider.request.side_effect = HTTPError(None, 402, 'private body', None, BytesIO(b'private'))
+                else:
+                    provider.request.return_value = response
+                plan = ({}, {}, Mock(), {}, {}, {}, {}, None)
+                output = Path(td) / 'run'
+                approval = {'path': str(Path(td) / 'approval.json'), 'sha256': 'a' * 64}
+                with (patch.dict(os.environ, {'DEEPSEEK_API_KEY': 'test-credential'}),
+                      patch.object(launch_live, 'audit', return_value=plan),
+                      patch.object(launch_live, 'Provider', return_value=provider),
+                      patch.object(launch_live, 'durable_ssh_worker') as durable_worker,
+                      patch.object(launch_live, 'ssh_worker') as worker):
+                    with self.assertRaisesRegex(ValueError, 'DeepSeek account balance unavailable'):
+                        launch_live.execute(output, approval, None, None, None, None)
+                provider.request.assert_called_once_with('/user/balance', timeout=10)
+                durable_worker.assert_not_called()
+                worker.assert_not_called()
+                self.assertEqual(list(Path(td).iterdir()), [])
+
+    def test_available_and_indeterminate_preflights(self):
+        for response, expected in ((BytesIO(b'{"is_available":true}'), ''),
+                                   (BytesIO(b'{"is_available":1}'), 'unexpected response schema'),
+                                   (URLError('private transport detail'), 'URLError')):
+            with self.subTest(expected=expected), redirect_stderr(StringIO()) as stderr:
+                provider = Mock()
+                if isinstance(response, Exception):
+                    provider.request.side_effect = response
+                else:
+                    provider.request.return_value = response
+                launch_live.check_provider_balance(provider)
+                message = stderr.getvalue()
+                self.assertNotIn('private transport detail', message)
+                if expected:
+                    self.assertIn(expected, message)
+                else:
+                    self.assertEqual(message, '')
+
+
+class ProviderDataIdleTests(unittest.TestCase):
+    @staticmethod
+    def frame(*, delta=None, finish=None, usage=None):
+        choices = [] if usage is not None else [dict(index=0, delta=delta or {}, finish_reason=finish)]
+        row = dict(model=MODEL, choices=choices)
+        if usage is not None:
+            row['usage'] = usage
+        return b'data: ' + json.dumps(row).encode() + b'\n\n'
+
+    @contextmanager
+    def lease(self, directory, frames, *, idle, chunked):
+        stop = Event()
+        peer_closed = Event()
+        requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                requests.append((self.path, self.rfile.read(int(self.headers['Content-Length']))))
+                self.close_connection = True
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.send_header('Connection', 'close')
+                if chunked:
+                    self.send_header('Transfer-Encoding', 'chunked')
+                self.end_headers()
+                try:
+                    for delay, payload in frames:
+                        if stop.wait(delay):
+                            return
+                        if chunked:
+                            payload = f'{len(payload):X}\r\n'.encode() + payload + b'\r\n'
+                        self.wfile.write(payload)
+                    if chunked:
+                        self.wfile.write(b'0\r\n\r\n')
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    peer_closed.set()
+
+        with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
+            thread.start()
+            provider = launch_live.Provider(f'http://127.0.0.1:{server.server_port}', MODEL, 'EE_SSE_TEST_KEY',
+                                            'fixture', 16)
+            upstream = launch_live.cfg.provider_transport(provider, idle)
+            opened = []
+
+            @contextmanager
+            def transport(payload, remaining):
+                with upstream(payload, remaining) as response:
+                    progress = launch_live.observed_stream(response, directory/'stream-progress.json', 1)
+                    with launch_live.cfg.DataIdleStream(response, idle, frames=progress) as stream:
+                        opened.append((response, stream))
+                        yield stream
+
+            try:
+                with patch.dict(os.environ, {'EE_SSE_TEST_KEY': 'loopback-fixture', 'no_proxy': '127.0.0.1'}):
+                    yield MaxLease(Limits(4096, 32, 2, 6000, 16), transport), opened, requests, peer_closed
+            finally:
+                stop.set()
+                server.shutdown()
+                thread.join()
+
+    def exchange(self, lease):
+        return lease.exchange(json.dumps(dict(model=MODEL, stream=True, thinking=THINK, reasoning_effort='max',
+                                             max_tokens=16, messages=[dict(role='user', content='fixture')])).encode())
+
+    def test_non_progress_cannot_keep_http_connection_alive(self):
+        for chunked, idle_frame in ((False, b': keep-alive\n\ndata:  \n\n' + self.frame(delta={
+                                         'role': 'assistant', 'content': '',
+                                         'tool_calls': [{'index': 0, 'function': {'arguments': ''}}]})),
+                                    (True, b': drip-with-no-newline ')):
+            with self.subTest(chunked=chunked), tempfile.TemporaryDirectory() as temp:
+                directory = Path(temp)
+                # The peer remains busy for >3 idle windows. Content stops after the first frame.
+                frames = [(0, self.frame(delta={'content':'first'}))] + [(.025, idle_frame)] * 80
+                with self.lease(directory, frames, idle=.6, chunked=chunked) as (lease, opened, requests, closed):
+                    with self.assertRaises(LeaseError):
+                        self.exchange(lease)
+                    self.assertEqual(lease.latest_rejection['reason'], 'upstream_transport')
+                    self.assertEqual(lease.latest_rejection['transport_code'], SSE_DATA_IDLE_TIMEOUT)
+                    self.assertEqual(len(lease.rows), 1)
+                    self.assertEqual(lease.rows[0]['usage'], 'uncertain_charged_reservation')
+                    self.assertTrue(closed.wait(1), 'the watchdog must release the upstream read/socket')
+                    self.assertEqual(len(requests), 1)
+                    self.assertTrue(opened[0][0].closed)
+                    self.assertFalse(opened[0][1].thread.is_alive())
+
+    def test_progress_outlives_idle_window_and_settles_once(self):
+        usage = dict(prompt_tokens=14, completion_tokens=5, total_tokens=19)
+        frames = [(0, self.frame(delta={'reasoning_content':'thinking'})),
+                  *[(.2, self.frame(delta={'content':'more'})) for _ in range(4)],
+                  (.2, self.frame(finish='stop')), (0, self.frame(usage=usage)), (0, b'data: [DONE]\n\n')]
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            with self.lease(directory, frames, idle=.6, chunked=True) as (lease, opened, requests, _):
+                start = monotonic()
+                self.assertEqual(self.exchange(lease), b''.join(payload for _, payload in frames))
+                self.assertGreater(monotonic()-start, .6)
+                self.assertIsNone(lease.latest_rejection)
+                self.assertEqual([row['usage'] for row in lease.rows], ['settled'])
+                self.assertEqual((lease.spent_input, lease.spent_output, len(requests)), (14, 5, 1))
+                self.assertTrue(opened[0][0].closed)
+                self.assertFalse(opened[0][1].thread.is_alive())
+                self.assertEqual(json.loads((directory/'stream-progress.json').read_bytes())['data_frames'], len(frames))
 
 
 class Bf16MigrationTests(unittest.TestCase):

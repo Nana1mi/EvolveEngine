@@ -18,6 +18,8 @@ MODEL='deepseek-flash'
 THINK={'type':'enabled'}
 DIAGNOSTIC_VERSION='max-lease-metadata-v3'
 GENERATION_TRUNCATED='generation_truncated'
+SSE_EOF_BEFORE_DONE='sse_eof_before_done'
+SSE_DATA_IDLE_TIMEOUT='sse_data_idle_timeout'
 TOOL_KINDS=frozenset({'read','edit','write','bash','ee_rpc','grep','find','ls'})
 # Only closed labels leave this trusted component. Never record request text, tool
 # arguments, reasoning content, or an upstream error body.
@@ -36,6 +38,37 @@ REJECTION_CODES={
     'API cost reservation exceeds remaining RMB':'api_cost_limit',
 }
 
+
+# Export only fixed classifications, even when an exception contains provider text.
+UPSTREAM_VERIFICATION_CODES = {
+    'SSE size reservation exceeded': 'sse_size_limit',
+    'duplicate terminal or late SSE data': 'sse_late_data',
+    'invalid stream chunk': 'sse_chunk_type',
+    'duplicate metered stream usage': 'sse_duplicate_usage',
+    'multiple assistant choices prohibited': 'sse_choices',
+    'invalid stream choice': 'sse_choice_type',
+    'invalid choice sequence': 'sse_choice_sequence',
+    'invalid stream delta': 'sse_delta_type',
+    'invalid reasoning delta': 'sse_reasoning_type',
+    'invalid stream tools list': 'sse_tools_type',
+    'invalid stream tool call': 'sse_tool_type',
+    'ambiguous tool identity': 'sse_ambiguous_tool_id',
+    'missing or unsupported SSE completion': 'sse_invalid_completion',
+    'valid SSE prefix ended before terminal marker': SSE_EOF_BEFORE_DONE,
+    'duplicate response tool ID': 'duplicate_tool_id',
+    'incomplete tool call response': 'missing_tool_id',
+    'missing authoritative stream usage': 'missing_usage',
+    'invalid token totals': 'invalid_usage_totals',
+    'incomplete stream reported usage above reservation': 'incomplete_usage_overrun',
+    'invalid output detail': 'invalid_usage_detail',
+    'invalid reasoning subset': 'invalid_reasoning_usage',
+    'server model or version mismatch': 'provider_identity_mismatch',
+    'provider reused tool-call ID': 'replayed_tool_id',
+}
+
+
+class StreamDataTimeout(TimeoutError):
+    """The SSE socket is alive, but the stream is no longer making progress."""
 
 
 class LeaseError(ValueError):
@@ -131,6 +164,7 @@ class MaxLease:
     def __init__(self,limits,transport,*,fingerprint=None, clock=time.monotonic, expected_prompt_fragments=()):
         self.limits=limits;self.transport=transport;self.fingerprint=fingerprint;self.clock=clock
         self.deadline=None if limits.wall_ms is None else clock()+limits.wall_ms/1000;self.spent_input=self.spent_output=0;self.rows=[];self.rejections=[];self.seen_ids={};self.poisoned=False
+        self.latest_rejection = None
         self._lock=Lock();self._expected_prompt_fragments=tuple(expected_prompt_fragments)
 
     def _left(self):
@@ -141,6 +175,8 @@ class MaxLease:
     def _read(self,up,ceiling):
         data=bytearray(); usage=None; reasons=[]; ids={};models=set();fps=set();finish=None;done=False
         first_delta = last_delta = None
+        saw_chunk = False
+        mark_progress = getattr(up, 'mark_sse_progress', None)
         for line in up:
             self._left();need(isinstance(line,bytes) and len(data)+len(line)<=self.sse_byte_limit(ceiling),'SSE size reservation exceeded')
             data.extend(line)
@@ -148,11 +184,16 @@ class MaxLease:
             piece=line[5:].strip()
             if not piece:continue
             need(not done,'duplicate terminal or late SSE data')
-            if piece==b'[DONE]':done=True;continue
+            if piece==b'[DONE]':
+                if mark_progress is not None:
+                    mark_progress()
+                done=True;continue
             c=json.loads(piece);need(type(c) is dict,'invalid stream chunk')
+            saw_chunk = True
             if c.get('model'):models.add(c['model'])
             if c.get('system_fingerprint'):fps.add(c['system_fingerprint'])
-            if c.get('usage') is not None:
+            progressed = c.get('usage') is not None
+            if progressed:
                 need(usage is None,'duplicate metered stream usage');usage=c['usage']
             choices=c.get('choices',[]);need(type(choices) is list and len(choices)<=1,'multiple assistant choices prohibited')
             for z in choices:
@@ -161,18 +202,42 @@ class MaxLease:
                 d=z.get('delta',{}) or {};need(type(d) is dict,'invalid stream delta');v=d.get('reasoning_content')
                 if v is not None:need(type(v) is str,'invalid reasoning delta');reasons.append(v)
                 calls=d.get('tool_calls') or [];need(type(calls) is list,'invalid stream tools list')
+                tool_progress = False
                 for x in calls:
                     need(type(x) is dict,'invalid stream tool call')
                     if x.get('id'):
-                        ix=x.get('index');need(type(x['id']) is str and type(ix) is int and ix>=0 and (ix not in ids or ids[ix]==x['id']),'ambiguous tool identity');ids[ix]=x['id']
-                if self.record_generation_timing and (v or d.get('content') or calls):
+                        ix=x.get('index');need(type(x['id']) is str and type(ix) is int and ix>=0 and (ix not in ids or ids[ix]==x['id']),'ambiguous tool identity')
+                        tool_progress |= ix not in ids
+                        ids[ix]=x['id']
+                    fn = x.get('function')
+                    if isinstance(fn, dict):
+                        tool_progress |= any(isinstance(fn.get(key), str) and bool(fn[key]) for key in ('name','arguments'))
+                text = d.get('content')
+                delta_progress = bool(v or (isinstance(text, str) and text) or tool_progress)
+                progressed |= delta_progress or z.get('finish_reason') is not None
+                if self.record_generation_timing and delta_progress:
                     last_delta = self.clock()
                     if first_delta is None:
                         first_delta = last_delta
                 if z.get('finish_reason') is not None:finish=z['finish_reason']
-        self._left();need(done and finish in self.finish_reasons,'missing or unsupported SSE completion')
+            if progressed and mark_progress is not None:
+                mark_progress()
+        self._left()
+        need(finish is None or (type(finish) is str and finish in self.finish_reasons),
+             'missing or unsupported SSE completion')
         need(len(set(ids.values()))==len(ids),'duplicate response tool ID')
         need(finish!='tool_calls' or ids,'incomplete tool call response')
+        if not done and saw_chunk:
+            # Preserve known identity and tool violations even when the stream also ended early.
+            need(models <= {MODEL} and (not self.fingerprint or fps <= {self.fingerprint}),
+                 'server model or version mismatch')
+            need(not (set(ids.values()) & self.seen_ids.keys()), 'provider reused tool-call ID')
+            if usage is not None:
+                reported_input, reported_output, _ = counts(usage)
+                need(reported_input <= self.rows[-1]['input_reserved'] and reported_output <= ceiling,
+                     'incomplete stream reported usage above reservation')
+            raise LeaseError('valid SSE prefix ended before terminal marker')
+        need(done and finish is not None, 'missing or unsupported SSE completion')
         if first_delta is not None:
             self.rows[-1]['generation_timing'] = dict(first_delta_monotonic=first_delta, last_delta_monotonic=last_delta)
         return bytes(data),usage,models,fps,finish,digest(''.join(reasons).encode()),bool(reasons),list(ids.values())
@@ -190,6 +255,7 @@ class MaxLease:
         """Transport is called with canonical bytes and remaining seconds. Unknown usage burns its reservation."""
         with self._lock:
             old_turns=len(self.rows)
+            self.latest_rejection = None
             meta=dict(request_bytes=len(raw) if type(raw) is bytes else None,
                       input_left=None if self.limits.input is None else max(0,self.limits.input-self.spent_input),
                       output_left=None if self.limits.output is None else max(0,self.limits.output-self.spent_output),
@@ -198,15 +264,19 @@ class MaxLease:
             stage={'phase':'lease'}
             try:return self._do(raw,meta,stage)
             except (ValueError,TypeError,RecursionError,RuntimeError) as exc:
+                reason=stage.get('upstream_reason')
+                if reason is None:
+                    if isinstance(exc,LeaseError):reason=REJECTION_CODES.get(str(exc),'request_schema')
+                    elif (stage['phase'] in {'replay','reservation','wire'} and
+                          isinstance(exc,(ValueError,TypeError,RecursionError))):reason='request_schema'
+                    else:reason='unknown'
+                for key in ('verification_code', 'transport_code'):
+                    if key in stage:
+                        meta[key] = stage[key]
+                self.latest_rejection = dict(reason=reason,phase=stage['phase'],metered_turns=old_turns,
+                    dispatched=len(self.rows)!=old_turns,http_status=stage.get('http_status'),**meta)
                 if len(self.rejections)<32:
-                    reason=stage.get('upstream_reason')
-                    if reason is None:
-                        if isinstance(exc,LeaseError):reason=REJECTION_CODES.get(str(exc),'request_schema')
-                        elif (stage['phase'] in {'replay','reservation','wire'} and
-                              isinstance(exc,(ValueError,TypeError,RecursionError))):reason='request_schema'
-                        else:reason='unknown'
-                    self.rejections.append(dict(reason=reason,phase=stage['phase'],metered_turns=old_turns,
-                       dispatched=len(self.rows)!=old_turns,http_status=stage.get('http_status'),**meta))
+                    self.rejections.append(self.latest_rejection)
                 if isinstance(exc,LeaseError):raise
                 raise LeaseError('model request unavailable; see trusted diagnostics') from None
 
@@ -318,10 +388,20 @@ class MaxLease:
                 stage['upstream_reason']='upstream_http'
                 if type(e.code) is int and 100<=e.code<=599:row['http_status']=stage['http_status']=e.code
                 e.close()
-            elif isinstance(e,(OSError,HTTPException)):stage['upstream_reason']='upstream_transport'
+            elif isinstance(e,(OSError,HTTPException)):
+                stage['upstream_reason']='upstream_transport'
+                if isinstance(e,StreamDataTimeout):
+                    row['transport_code'] = stage['transport_code'] = SSE_DATA_IDLE_TIMEOUT
             elif isinstance(e,LeaseError) and str(e)=='provider wall lease exhausted':stage['upstream_reason']='wall_lease'
             elif isinstance(e,(ValueError,KeyError,TypeError,RecursionError)) and stage['phase']!='upstream_open':
                 stage['upstream_reason']='upstream_verification'
+                if isinstance(e, LeaseError):
+                    code = UPSTREAM_VERIFICATION_CODES.get(str(e), 'verification_unknown')
+                elif isinstance(e, (json.JSONDecodeError, UnicodeDecodeError)):
+                    code = 'sse_invalid_json'
+                else:
+                    code = 'verification_unknown'
+                row['verification_code'] = stage['verification_code'] = code
             else:stage['upstream_reason']='unknown'
             raise LeaseError('provider stream failed verification; no automatic retry') from None
         finally:

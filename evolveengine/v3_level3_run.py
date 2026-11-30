@@ -1,15 +1,16 @@
 """Level 3 exploration driver: trusted worker dispatch and durable Pi handoff."""
+from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from math import exp, isfinite, log
 import os
 from pathlib import Path
 from subprocess import SubprocessError
-from threading import Event, Lock, Thread
+from threading import Event, Lock, RLock, Thread
 from time import monotonic, sleep
 
 from .journal import Journal
-from .v3_level3_artifacts import HarnessAssets
+from .v3_level3_artifacts import HarnessAssets, validate_artifact_query
 from .v3_harness import Lineage, Snapshot, canonical, digest
 from .v3_level3_holdout import register_review
 from .v3_level3_lifecycle import Checkpoint, Lifecycle, QualifiedEngine, RECOVERABLE
@@ -17,7 +18,7 @@ from .v3_level3_upload import Upload
 from .v3_level3_web_research import SCOPE as WEB_SCOPE, WebResearch
 from . import v3_level3_scoring as business, v3_level3_weight_audit as weights
 from .v3_level3_workload import FIRST_LIVE_PAIR
-from .v3_provider import GENERATION_TRUNCATED
+from .v3_provider import GENERATION_TRUNCATED, SSE_EOF_BEFORE_DONE
 from .v3_runner import Gateway, MAX_REPLY, RpcAudit, exception_details, need
 
 EMPTY = dict(prompts=[], skills=[], extensions=[], workflows=[], memory=[])
@@ -25,6 +26,8 @@ OPS = frozenset({'develop_build', 'develop_quality', 'develop_measure', 'develop
 CORE = OPS - {'develop_profile', 'develop_diagnostic'}
 SCENES = ('W1', 'W2', 'W3', 'W4')
 MODE = 'evolving_train'
+CONFIRM_TERMINAL_STATUSES = frozenset({'eligible','regression','timed_output_mismatch',
+                                      'workload_drift','weight_audit_rejected'})
 
 
 @dataclass(frozen=True)
@@ -163,6 +166,7 @@ class Run:
         self.require_measurement = require_measurement
         self.paired_timing, self.next_timing_pair, self.e0 = paired_timing, FIRST_LIVE_PAIR, None
         self.measurements = {}
+        self.kernel_pages = OrderedDict()
         self.journal, self.contract, self.lineage, self.worker = journal, contract, lineage, worker
         self.research = research
         self.deadline, self.left, self.calls, self.reservations = deadline, node_ms, calls, reservations
@@ -170,12 +174,17 @@ class Run:
         self.qualified_builds = {}
         self.receipts, self.builds, self.facts, self.drafts = {}, {}, {}, {}
         self.jobs, self.events = [], []
+        self._record_lock = RLock()
         self.worker_invalid, self.pending = False, None
         self.rpc_unsettled = False
         self.lifecycle = Lifecycle(journal, verify_artifact=self._artifact, verify_quality=self._quality,
                                    verify_measure=self._measure, verify_wip=self._wip, max_recoveries=None if deadline is None else 1)
 
     def _event(self, op, **data):
+        with self._record_lock:
+            self._record_event(op, **data)
+
+    def _record_event(self, op, **data):
         row = dict(operation=op, **data)
         self.events.append(row)
         self.journal.event(f'dispatch/{len(self.events):06}', row)
@@ -226,8 +235,9 @@ class Run:
     def add_engine(self, engine, parent=None):
         self.engines[engine.digest] = engine
         self.parents.setdefault(engine.digest, set()).add(parent)
-        source = self.journal.put('level3_engine', self.contract.to_args(engine))
-        self._event('engine_registered', engine=engine.digest, parent=parent, source_object=source)
+        with self._record_lock:
+            source = self.journal.put('level3_engine', self.contract.to_args(engine))
+            self._event('engine_registered', engine=engine.digest, parent=parent, source_object=source)
         return engine.digest
 
     def _can_dispatch(self, cap, count=1):
@@ -263,7 +273,7 @@ class Run:
                 ancestors = set().union(*(self.parents.get(item, set()) for item in level)) - {None}
         need(op == 'develop_build' or build is not None, 'candidate must be built before this operation')
         qualified = self.qualified.get(engine.digest)
-        need(op != 'develop_measure' or qualified is not None and qualified.build == build.evidence,
+        need(op != 'develop_measure' or stress or qualified is not None and qualified.build == build.evidence,
              'scoring requires quality acceptance for the loaded build')
         if self.left is not None:
             self.left -= cap
@@ -319,15 +329,17 @@ class Run:
             self.left += cap - result.node_ms
         self.receipts[result.evidence] = result
         row.update(asdict(result))
-        saved = self.journal.put('level3_worker_result', asdict(result))
-        self._event('worker_settled', evidence=result.evidence, result_object=saved)
+        with self._record_lock:
+            saved = self.journal.put('level3_worker_result', asdict(result))
+            self._event('worker_settled', evidence=result.evidence, result_object=saved)
         if op == 'develop_build' and result.status == 'built':
             self.builds[engine.digest] = result
         if op == 'develop_quality' and result.status == 'valid':
             if self.weight_audit:
                 need(bool(result.data.get('weight_observation')), 'Worker did not collect registered weight telemetry')
             artifact = QualifiedEngine(engine.digest, result.build, result.evidence)
-            self.lifecycle.record_quality_pass(artifact)
+            with self._record_lock:
+                self.lifecycle.record_quality_pass(artifact)
             self.qualified[engine.digest] = artifact
             self.qualified_builds[engine.digest, result.build] = artifact
         if op == 'develop_measure' and result.status == 'observed' and not stress:
@@ -346,7 +358,8 @@ class Run:
                 return dict(status='timed_output_mismatch', engine=engine.digest,
                             evidence=result.evidence, reference=reference.evidence)
             comparison = compare_dev(comparison_base, result,replay_floors=(self.score_policy or {}).get('replay_audit_floors')) if comparison_base is not None else None
-            self.lifecycle.record_measure(qualified, result.evidence)
+            with self._record_lock:
+                self.lifecycle.record_measure(qualified, result.evidence)
             self.measurements[engine.digest, result.build] = result.evidence
             if comparison is not None:
                 row['performance'] = comparison
@@ -429,7 +442,7 @@ class Run:
 
     def confirm_performance(self, engine, cancelled=None):
         summary = self.business_summary(engine.digest)
-        if summary['status'] in {'eligible', 'regression', 'timed_output_mismatch', 'workload_drift','weight_audit_rejected'}:
+        if summary['status'] in CONFIRM_TERMINAL_STATUSES:
             return summary
         count = max(0, business.MIN_PAIRS - summary['pairs'])
         if count == 0:
@@ -602,6 +615,43 @@ class Run:
         pointer.write_text(path.name + '\n', encoding='ascii')
         pointer.replace(folder/'latest')
 
+    def _preflight_background(self, operation, args):
+        fields = {'engine','scenes','windows','inputs'} if operation == 'develop_profile' else {'engine'}
+        need('engine' in args and args.keys() <= fields, f'{operation} requires an engine digest and supported arguments')
+        identity = args['engine']
+        need(type(identity) is str and identity in self.engines, 'unknown Engine digest')
+        op = {'confirm_cold_build':'develop_build', 'confirm_performance':'develop_measure',
+              'develop_stress':'develop_measure'}.get(operation, operation)
+        need(op in self.reservations, 'operation not available in this run')
+        need(operation != 'develop_stress' or self.scoring in business.NATURAL_VERSIONS,
+             'non-scoring stress is unavailable for this workload')
+        build = self.builds.get(identity)
+        need(op == 'develop_build' or build is not None, 'candidate must be built before this operation')
+        if op == 'develop_measure' and operation != 'develop_stress':
+            qualified = self.qualified.get(identity)
+            need(qualified is not None and qualified.build == build.evidence,
+                 'scoring requires quality acceptance for the loaded build')
+        if operation == 'confirm_cold_build':
+            need(build is not None, 'candidate must be built before independent verification')
+        if operation == 'develop_profile':
+            scenes = args.get('scenes')
+            windows = args.get('windows', 1)
+            need('scenes' not in args or type(scenes) is list and scenes and all(type(s) is str for s in scenes),
+                 'profile scenes must be a nonempty list of scene names')
+            need(type(windows) is int and windows >= 1, 'profile windows must be a positive integer')
+            need('inputs' not in args or type(args['inputs']) is dict, 'profile inputs must map scene names to waves')
+        if operation == 'develop_build' and self.paired_timing and identity == self.e0.digest and build is not None:
+            return  # Reuse the already verified development reference build.
+        if operation == 'confirm_cold_build' and (build.data.get('build_mode') == 'independent_cold'
+                                                  or not self.business_summary(identity)['eligible_for_delivery']):
+            return  # Cached response or qualification refusal; no Worker dispatch.
+        finite_lease = self.left is not None or self.calls is not None or self.deadline is not None
+        if finite_lease and operation == 'confirm_performance' and self.business_summary(identity)['status'] in CONFIRM_TERMINAL_STATUSES:
+            return
+        paired = self.paired_timing and operation in {'develop_measure','confirm_performance'}
+        need(self._can_dispatch(self.reservations[op], count=2 if paired else 1),
+             'node, wall or call lease cannot cover both runs in the comparison' if paired else 'worker lease unavailable')
+
     @contextmanager
     def handler(self, segment, state, *, audit=None):
         parent = self.drafts[state.wip][1] if state.wip else state.engine.engine
@@ -611,10 +661,10 @@ class Run:
         synchronous_worker = Event()
         worker_routes = OPS | {'develop_stress','confirm_performance','confirm_cold_build','diagnostic_submit'}
 
-        def process(op, args):
+        def execute(op, args):
             nonlocal active, background
             if op in {'job_status','job_cancel'} and self.scoring:
-                need(set(args) == {'job'} and args['job'] in jobs, 'unknown segment job')
+                need(set(args) == {'job'} and type(args['job']) is str and args['job'] in jobs, 'unknown segment job')
                 job = jobs[args['job']]
                 with job['lock']:
                     if op == 'job_cancel' and job['status'] == 'running':
@@ -624,13 +674,20 @@ class Run:
                     return 200, {k: v for k, v in job.items() if k not in {'lock','cancel'}}
             need(self.pending is None and not self.worker_invalid and (self.deadline is None or monotonic() < self.deadline), 'segment ended or unavailable')
             busy = background is not None and background.is_alive()
-            if busy:
+            if busy and op == 'artifact_query':
+                cached = self._artifact_page(args, cache_only=True)
+                if cached is not None:
+                    return 200, cached
+                return 409, dict(status='worker_busy', job=active,
+                                 error='uncached artifact reads share the Worker channel; retry after the active job settles')
+            if busy and op != 'candidate_submit':
                 return 409, dict(status='worker_busy', job=active)
             if op == 'submit_job' and self.scoring:
-                need(set(args) == {'operation','arguments'} and args['operation'] in
-                     (worker_routes - {'develop_diagnostic'})
+                need(set(args) == {'operation','arguments'} and type(args['operation']) is str and args['operation'] in
+                     (worker_routes - {'develop_diagnostic', 'diagnostic_submit'})
                      and type(args['arguments']) is dict, 'unsupported background job')
                 name, values = args['operation'], args['arguments']
+                self._preflight_background(name, values)
                 active = f'{segment}-{len(jobs)+1}'
                 job = dict(job=active, operation=name, status='running', lock=Lock(), cancel=Event())
                 jobs[active] = job
@@ -647,7 +704,7 @@ class Run:
                             raise RuntimeError('invalid background job response envelope')
                         status, result = code, reply
                     except (ValueError, KeyError, TypeError, PermissionError) as exc:
-                        status, result = 400, dict(error=type(exc).__name__)
+                        status, result = 400, dict(error=str(exc)[:240] if type(exc) is ValueError else type(exc).__name__)
                     except Exception as exc:
                         status, result = 500, dict(error=type(exc).__name__)
                         detail = exception_details(exc)
@@ -671,11 +728,19 @@ class Run:
                 synchronous_worker.set()
             try:
                 return self._rpc(op, args, segment, parent)
-            except (ValueError, KeyError, TypeError, PermissionError) as e:
-                self._event('tool_refused', tool=op, error=type(e).__name__)
-                return 400, dict(status='denied', error=str(e)[:240] if type(e) is ValueError else type(e).__name__)
             finally:
                 synchronous_worker.clear()
+        def refused(op, exc):
+            self._event('tool_refused', tool=op, error=type(exc).__name__)
+            return 400, dict(status='denied', error=str(exc)[:240] if type(exc) is ValueError else type(exc).__name__)
+
+        def process(op, args):
+            # A decoded upload is now a logical RPC; name that operation in the audit.
+            try:
+                return execute(op, args)
+            except (ValueError, KeyError, TypeError, PermissionError) as exc:
+                return refused(op, exc)
+
         upload = Upload(process, objective=bool(self.scoring))
         lock = Lock()
         closed = Event()
@@ -684,7 +749,10 @@ class Run:
             with lock:
                 need(not closed.is_set() and self.pending is None and (not self.worker_invalid or op == 'job_status')
                      and (self.deadline is None or monotonic() < self.deadline), 'segment ended or unavailable')
-                return upload(op, args)
+                try:
+                    return upload(op, args)
+                except (ValueError, KeyError, TypeError, PermissionError) as exc:
+                    return refused(op, exc)
 
         def worker_active():
             job_thread = background
@@ -708,6 +776,27 @@ class Run:
             if background is not None:
                 background.join()
 
+    def _artifact_page(self, args, *, cache_only=False):
+        need('view' in args and set(args) <= {'view','identity','offset','limit'}, 'invalid artifact query')
+        identity, offset, limit = validate_artifact_query(**args)
+        view = args['view']
+        key = (identity, offset, limit)
+        cached = cache_only and view == 'kernels' and key in self.kernel_pages
+        if cached:
+            response = self.kernel_pages[key]
+            self.kernel_pages.move_to_end(key)
+        elif cache_only:
+            return None
+        else:
+            response = self.worker.artifact_query(view=view, identity=identity, offset=offset, limit=limit)
+            if view == 'kernels':
+                self.kernel_pages[key] = response
+                if len(self.kernel_pages) > 128:
+                    self.kernel_pages.popitem(last=False)
+        self._event('artifact_query', view=view, identity=identity, cached=cached,
+                    response_sha256=digest(canonical(response)))
+        return response
+
     def _rpc(self, op, args, segment, parent, *, cancelled=None):
         if op == 'dependency_fetch':
             need(self.continuous and set(args) == {'name','version'}, 'pinned npm dependencies require objective mode')
@@ -718,6 +807,8 @@ class Run:
         if op in {'harness_asset_put','harness_asset_read'}:
             need(self.assets is not None, 'assets require interactive exploration')
             if op == 'harness_asset_read':
+                need({'identity'} <= args.keys() <= {'identity','offset','limit'},
+                     'harness_asset_read takes identity (SHA-256), optional offset and limit')
                 return 200, self.assets.read(**args)
             result = self.assets.put(**args)
             if result['committed']:
@@ -737,10 +828,7 @@ class Run:
             need(self.scoring and set(args) == {'engine'}, 'confirmation requires an interactive candidate digest')
             return 200, self.confirm_performance(self.engines[args['engine']], cancelled)
         if op == 'artifact_query':
-            need('view' in args and set(args) <= {'view','identity','offset','limit'}, 'invalid artifact query')
-            response = self.worker.artifact_query(**args)
-            self._event(op, view=args['view'], identity=args.get('identity'), response_sha256=digest(canonical(response)))
-            return 200, response
+            return 200, self._artifact_page(args)
         if op == 'diagnostic_submit':
             diagnostic_max = 2 << 20 if self.scoring else 24 << 10
             need(set(args) == {'engine', 'source'} and type(args['engine']) is str
@@ -881,20 +969,32 @@ class Run:
         raise ValueError('unregistered Level 3 operation')
 
 
+def _latest_rejection(model):
+    # MaxLease tracks the last exchange independently of the capped history.
+    if hasattr(model, 'latest_rejection'):
+        return model.latest_rejection
+    return model.rejections[-1] if model.rejections else None
+
+
 def _recovery(model):
     if model.rows and model.rows[-1]['result'] == GENERATION_TRUNCATED and model.rows[-1]['usage'] == 'settled':
         return GENERATION_TRUNCATED
-    if model.rejections and not model.rejections[-1]['dispatched'] and model.rejections[-1]['reason'] == 'context_generation_window':
+    rejection = _latest_rejection(model)
+    if rejection and not rejection['dispatched'] and rejection['reason'] == 'context_generation_window':
         return 'context_generation_window'
     return None
 
 
 def _fresh_segment_recovery(model):
     recover = _recovery(model)
-    if recover or not model.rejections:
+    last = _latest_rejection(model)
+    if recover or not last:
         return recover
-    last = model.rejections[-1]
-    if (last['reason'] == 'upstream_transport' or
+    incomplete_stream = (last['reason'] == 'upstream_verification'
+                         and last.get('phase') == 'upstream_read'
+                         and last.get('dispatched') is True
+                         and last.get('verification_code') == SSE_EOF_BEFORE_DONE)
+    if (incomplete_stream or last['reason'] == 'upstream_transport' or
             (last['reason'] == 'upstream_http' and last.get('http_status') in {408,429,500,502,503,504})):
         return 'network_failure'
     return None
@@ -902,8 +1002,8 @@ def _fresh_segment_recovery(model):
 
 def _budget_limited(model):
     """Distinguish local token-budget admission from a Pi/transport failure."""
-    return bool(model.rejections and not model.rejections[-1].get('dispatched')
-                and model.rejections[-1].get('reason') == 'token_reservation')
+    rejection = _latest_rejection(model)
+    return bool(rejection and not rejection.get('dispatched') and rejection.get('reason') == 'token_reservation')
 
 
 def explore(output, contract, worker, launcher, lease_factory, runtime, prompt, limits, *, node_ms, calls,
@@ -1097,9 +1197,22 @@ def explore(output, contract, worker, launcher, lease_factory, runtime, prompt, 
                 state._event('guest_watchdog', segment=segment, fault=watchdog, cleanup_verified=watchdog_cleanup)
                 if watchdog_cleanup and not state.pending and all(row.get('usage') == 'settled' for row in lease.rows):
                     recover = 'guest_failure'
+            # A completed Broker receipt does not prove Pi received it before its timeout.
+            # Resume only with clean teardown and authoritative accounting for this segment.
+            latest_rejection = _latest_rejection(lease)
+            late_pi_timeout = (continuous and clean and not state.pending
+                               and report.get('relay_settled') is True and report.get('pi_reader_settled') is True
+                               and report.get('pi_exit') == 0 and report.get('pi_errors', 0) >= 1
+                               and report.get('pi_request_timed_out') is True
+                               and latest_rejection is None and bool(lease.rows)
+                               and lease.rows[-1].get('result') == 'complete'
+                               and all(row.get('usage') == 'settled' for row in lease.rows))
+            if late_pi_timeout:
+                recover = 'network_failure'
+                state._event('pi_request_timeout', segment=segment, broker_result='complete')
             if deadline is None and recover in RECOVERABLE:
-                # For a guest failure, model turns alone are not recovery progress.
-                progressed = (state.latest_checkpoint != last if recover == 'guest_failure' else
+                # The late response was never delivered to Pi and cannot count as progress.
+                progressed = (state.latest_checkpoint != last if late_pi_timeout or recover == 'guest_failure' else
                               any(r.get('result') == 'complete' for r in lease.rows))
                 consecutive_failures = consecutive_failures + 1 if recover == previous_failure and not progressed else 1
                 previous_failure = recover
@@ -1139,6 +1252,8 @@ def explore(output, contract, worker, launcher, lease_factory, runtime, prompt, 
                     reason = 'wall_timeout'
                 elif _budget_limited(lease):
                     reason = 'resource_limit'
+                elif latest_rejection and latest_rejection.get('reason') == 'upstream_verification':
+                    reason = 'upstream_verification'
                 else:
                     reason = 'no_explicit_delivery' if terminated else 'runtime_failure'
             state.lifecycle.stop(segment, cause=reason)
