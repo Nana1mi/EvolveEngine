@@ -32,7 +32,7 @@ from evolveengine.v3_level3_holdout import review_metadata
 from evolveengine.v3_level3_research import PublicCorpus
 from evolveengine.v3_level3_web_research import SCOPE as OPEN_RESEARCH, WebResearch
 from evolveengine.v3_level3_run import CORE, explore
-from evolveengine import v3_level3_scoring as business
+from evolveengine import v3_level3_policy as conf_policy, v3_level3_scoring as business
 from evolveengine.v3_level3_source import SourceContract
 from evolveengine.v3_level3_trace import TraceRecorder
 from evolveengine.v3_level3_worker_ssh import _worker_command, durable_ssh_worker, ssh_worker
@@ -94,15 +94,32 @@ def system_for(config):
             f"Optimize interactive decode TPOT. The weighted geometric mean gives W1 short single-request decode {_w['W1']}%, "
             f"W2 ordinary interactive decode {_w['W2']}%, W3 long-context TTFT {_w['W3']}%, W4 concurrent throughput {_w['W4']}%. "
         )
+    c_pol = conf_policy.resolve_confirmation_policy(
+        config.get('registered_confirmation_policy', config.get('confirmation_policy'))
+    )
+    _confirm_desc = (
+        '(3) confirm_performance {engine} on your winning candidate ('
+        + (
+            'source/native/Python changes automatically run an independent_cold build + develop_quality, whereas pure runtime-config (ee_runtime.json) overlays over a live/restored certified independent_cold ancestor reuse the certified binary without rebuilding, '
+            if c_pol['allow_runtime_reuse_certification']
+            else 'automatically runs independent_cold build if needed and re-verifies develop_quality, '
+        )
+        + 'followed by 2 matched B+ passes vs frozen E0 pairs 1 & 2 with independent authenticity-replay verification to become eligible for finish_exploration; '
+        + (
+            'independent milestone sampling is deferred to final nomination'
+            if c_pol['sampling_trigger'] == 'final_nomination_only'
+            else 'milestone sampling runs on historical_best and final nomination'
+        )
+        + '). '
+    )
     _eval_guide = (
         'Use the 3-tier evaluation workflow against frozen pre-calibrated E0 (no live E0 re-timing overhead): '
-        '(1) mandatory develop_build + develop_quality (~4m); '
-        '(2) optional develop_screen {engine} (~5m 1-wave non-scoring screen returning screen_vs_frozen_e0 ratios and decode_concurrency_curves) '
-        'or develop_measure {engine} (~17m single-pass full B+ vs frozen E0 pair 1 -> provisional_needs_confirmation; freely stack child candidates via candidate_submit {parent}); '
-        '(3) confirm_performance {engine} on your winning candidate (Scheme 2: automatically runs independent_cold build if needed, re-verifies develop_quality, '
-        'and runs 2 cold-build B+ passes vs frozen E0 pairs 1 & 2 with independent authenticity-replay verification to become eligible for finish_exploration). '
-        'You can use submit_job {operation, arguments} for builds, screens, measurements, or confirmation and job_status {job} to retrieve its result while working locally. '
-        'facts lists the calibrated per-scene floors, environment_facts, and current best eligible build.'
+        '(1) candidate_submit diffs strictly against parent (default workspace_base; include modified callers/config or specify parent explicitly) followed by mandatory develop_build + develop_quality (~4m); '
+        '(2) optional develop_screen {engine} (~5m 1-wave non-scoring screen returning screen_vs_frozen_e0 + vs_parent ratios and decode_concurrency_curves) '
+        'or develop_measure {engine} (~17m single-pass full B+ vs frozen E0 pair 1 + vs_parent -> provisional_needs_confirmation; freely stack child candidates via candidate_submit {parent}); '
+        + _confirm_desc +
+        'Use submit_job {operation, arguments} for builds, screens, measurements, or confirmation; call job_wait {job, timeout_seconds?} (event-driven terminal wait, zero wasted idle time compared to bash sleep polling) when ready to collect results, or job_status {job} while working locally. '
+        'facts lists the calibrated per-scene floors, confirmation_policy, environment_facts, and current best eligible build.'
         if is_wb_v3 else
         'Read all four ratios and raw milliseconds per output token. Screen with develop_measure. '
         'You can use submit_job {operation, arguments} for slow builds or confirmation and job_status {job} '
@@ -162,7 +179,7 @@ def system_for(config):
                        f'Calibrated primary-scene precision half-width targets are {ptargets}. '
                        'The quality lane includes 16K/64K long-context logprob verification and trajectory parity against the E0 anchor. '
                        'E0 performance is pre-calibrated and frozen across matched request pairs; candidates compare directly against the request-matched frozen E0 receipts. '
-                       'Use develop_screen for rapid 1-wave non-scoring screening, develop_measure for single-pass provisional B+ evaluation, confirm_performance for 2-pair cold-build + replay confirmation, and develop_stress for unscored fixed-output tests. '
+                       'Use develop_screen for rapid 1-wave non-scoring screening, develop_measure for single-pass provisional B+ evaluation, confirm_performance for policy-governed 2-pair + replay confirmation, and develop_stress for unscored fixed-output tests. '
                        'You choose your own optimization direction autonomously: attention/GEMM/sampling kernels, Triton/CUDA/FlashInfer/CUTLASS, torch.compile, CUDA Graphs, scheduling, KV/HiCache management, or weight-free / draft-based / custom speculative decoding are all allowed. '
                        'Keep the pinned BF16 Target weights (/model), bfloat16 KV cache dtype, and target output/sampling semantics intact.')
         elif config['scoring'] == business.WORKBUDDY_V2_VERSION:

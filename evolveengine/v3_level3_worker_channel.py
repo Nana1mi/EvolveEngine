@@ -147,6 +147,38 @@ def serve(source, sink, contract, worker, registration, lease, *, e0_only=False,
                       worker.verify(result) is True)
                 response = dict(seq=seq,kind='verified',verified=ok)
                 failed_verification = not ok
+            elif op == 'restore_build':
+                need(set(frame) == {'operation', 'engine', 'candidate', 'archived_build', 'cap_ms'}
+                     and frame['operation'] == 'develop_build' and _digest(frame['archived_build']),
+                     'invalid Worker restore_build request')
+                cap = frame['cap_ms']
+                need('develop_build' in limits and type(cap) is int
+                     and (jobs is None or jobs > 0) and 0 < cap <= limits['develop_build']
+                     and (remaining is None or cap <= remaining), 'Worker authorization exceeded')
+                candidate = contract.from_args(frame['candidate'])
+                need(not e0_only or candidate.digest == binding['e0'], 'engineering Worker only accepts E0')
+                need(candidate.digest == frame['engine'], 'invalid candidate identity')
+                restore_fn = getattr(worker, 'restore_certified_build', None)
+                if not callable(restore_fn):
+                    response = dict(seq=seq, kind='restored', restored=False, reason='restore_not_supported')
+                else:
+                    with monitor():
+                        restored_result, reason = restore_fn(candidate, frame['archived_build'], cap)
+                    if restored_result is None:
+                        response = dict(seq=seq, kind='restored', restored=False,
+                                        reason=reason or 'not_restorable')
+                    else:
+                        _check_result(restored_result, candidate.digest, 'develop_build', None, cap)
+                        need(restored_result.data.get('build_mode') == 'independent_cold'
+                             and restored_result.data.get('artifact_reuse') == 'verified_certified_reuse'
+                             and worker.verify(restored_result) is True
+                             and records.get(restored_result.evidence, restored_result) == restored_result,
+                             'Worker restored build failed verification')
+                        if jobs is not None:
+                            jobs -= 1
+                            remaining -= restored_result.node_ms
+                        records[restored_result.evidence] = restored_result
+                        response = dict(seq=seq, kind='restored', restored=True, result=asdict(restored_result))
             else:
                 source_text = pair_index = workload = None
                 verify_replay = True
@@ -334,6 +366,26 @@ class WorkerClient:
 
     def independent_build(self, engine, cap):
         return self._run('independent_build', 'develop_build', engine, None, cap)
+
+    def restore_build(self, engine, archived_build, cap):
+        row = self._call('restore_build', 'restored', max(30, cap / 1000 + 15),
+                         operation='develop_build', engine=engine.digest,
+                         candidate=self._contract.to_args(engine),
+                         archived_build=archived_build, cap_ms=cap)
+        if not row.get('restored'):
+            self.last_restore_reason = row.get('reason')
+            return None
+        try:
+            need(isinstance(row.get('result'), dict), 'invalid Worker restore result envelope')
+            result = WorkerResult(**row['result'])
+            _check_result(result, engine.digest, 'develop_build', None, cap)
+            need(result.data.get('build_mode') == 'independent_cold'
+                 and result.data.get('artifact_reuse') == 'verified_certified_reuse',
+                 'unverified restored build metadata')
+            return result
+        except Exception:
+            self._stopped = True
+            raise
 
     def sampling(self,engine,build,cap,challenge):
         return self._run('sampling','develop_quality',engine,build,cap,challenge=challenge)

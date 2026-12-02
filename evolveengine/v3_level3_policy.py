@@ -197,7 +197,7 @@ def evaluate_build_certification(engine_id, build_result, *, receipts, engines, 
     data = getattr(build_result, 'data', None) or {}
     mode = data.get('build_mode')
     if mode == 'independent_cold':
-        return dict(
+        out = dict(
             certified=True,
             kind='independent_cold',
             policy=policy['version'],
@@ -206,6 +206,11 @@ def evaluate_build_certification(engine_id, build_result, *, receipts, engines, 
             reason='independent_cold_build',
             impact=None,
         )
+        if isinstance(data.get('artifact_reuse'), str):
+            out['artifact_reuse'] = data['artifact_reuse']
+        if _is_hex64(data.get('restored_from_build')):
+            out['restored_from_build'] = data['restored_from_build']
+        return out
     if not policy['allow_runtime_reuse_certification']:
         return dict(certified=False, kind=None, cold_ancestor_build=None, cold_ancestor_engine=None,
                     reason='policy_requires_independent_cold', impact=None)

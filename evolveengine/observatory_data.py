@@ -64,7 +64,7 @@ OPAQUE_QUALITY_CASES = ('numeric_32', 'natural_eos_4', 'long_context_logprob_16k
 CASES = REPLAY_CASES | {'sampling_three_bin'} | LONG_CTX_CASES
 TOOLS = frozenset('''read write edit bash grep find ls ee_rpc
     develop_build develop_quality develop_screen develop_measure develop_profile develop_diagnostic develop_stress
-    diagnostic_submit confirm_performance confirm_cold_build submit_job job_status job_cancel
+    diagnostic_submit confirm_performance confirm_cold_build submit_job job_status job_wait job_cancel
     candidate_submit harness_submit harness_activate harness_status harness_asset_save
     harness_asset_put harness_asset_read harness_asset_restore dependency_fetch asset_fetch python_syntax_check
     artifact_query checkpoint_save save_checkpoint continue_session finish_exploration facts
@@ -509,6 +509,115 @@ def compute_build_summaries(points, scoring_cfg):
     return summaries
 
 
+def _attach_parent_deltas(out, build_meta=None):
+    """Attach parent-relative score deltas and build provenance metadata onto build_summaries & points."""
+    summaries = out.get('build_summaries') or []
+    versions = out.get('versions') or []
+    parent_by_engine = {}
+    version_by_engine = {}
+    for v in versions:
+        if not isinstance(v, dict) or not v.get('id'):
+            continue
+        version_by_engine[v['id']] = v
+        if v.get('parent'):
+            parent_by_engine[v['id']] = v['parent']
+    baseline = out.get('baseline')
+    best_by_engine = {}
+    for s in summaries:
+        eng = s.get('engine')
+        ws = s.get('weighted_score')
+        if not eng or ws is None or ws <= 0:
+            continue
+        rank = (
+            1 if s.get('status') == 'eligible' else 0,
+            0 if s.get('status') == 'regression' else 1,
+            s.get('pairs') or 0,
+            ws,
+        )
+        prev = best_by_engine.get(eng)
+        if prev is None or rank > prev[0]:
+            best_by_engine[eng] = (rank, s)
+    bmeta = build_meta or {}
+    for s in summaries:
+        bld = s.get('build')
+        if bld and bld in bmeta:
+            for mk in ('build_mode', 'artifact_reuse', 'restored_from_build'):
+                if bmeta[bld].get(mk) is not None:
+                    s[mk] = bmeta[bld][mk]
+        eng = s.get('engine')
+        v_info = version_by_engine.get(eng) or {}
+        if 'identical_to_parent' in v_info:
+            s['identical_to_parent'] = v_info['identical_to_parent']
+        if 'changed_file_count_vs_parent' in v_info:
+            s['changed_file_count_vs_parent'] = v_info['changed_file_count_vs_parent']
+        parent_id = parent_by_engine.get(eng)
+        ws = s.get('weighted_score')
+        if not parent_id or ws is None or ws <= 0:
+            continue
+        if parent_id == baseline:
+            p_ws = 1.0
+            p_ratios = {k: 1.0 for k in (s.get('scene_ratios') or {})}
+            p_build = None
+            p_pairs = None
+        else:
+            p_entry = best_by_engine.get(parent_id)
+            if p_entry is None:
+                continue
+            p_sum = p_entry[1]
+            p_ws = p_sum.get('weighted_score')
+            p_ratios = p_sum.get('scene_ratios') or {}
+            p_build = p_sum.get('build')
+            p_pairs = p_sum.get('pairs')
+        if not p_ws or p_ws <= 0:
+            continue
+        ws_rel = ws / p_ws
+        s['parent_engine'] = parent_id
+        if p_build:
+            s['parent_build'] = p_build
+        if p_pairs is not None:
+            s['parent_pairs'] = p_pairs
+        s['parent_weighted_score'] = p_ws
+        s['weighted_score_vs_parent'] = ws_rel
+        s['delta_pct_vs_parent'] = (ws_rel - 1.0) * 100.0
+        s['scene_ratios_vs_parent'] = {
+            k: sr / p_ratios[k]
+            for k, sr in (s.get('scene_ratios') or {}).items()
+            if p_ratios.get(k) and p_ratios[k] > 0
+        }
+    for pt in (out.get('points') or []):
+        if pt.get('vs_parent'):
+            continue
+        eng = pt.get('engine')
+        agg = num(pt.get('aggregate'))
+        parent_id = parent_by_engine.get(eng)
+        if not parent_id or agg is None or agg <= 0:
+            continue
+        if parent_id == baseline:
+            p_ws = 1.0
+            p_ratios = {k: 1.0 for k in (pt.get('ratios') or {})}
+        else:
+            p_entry = best_by_engine.get(parent_id)
+            if p_entry is None:
+                continue
+            p_sum = p_entry[1]
+            p_ws = p_sum.get('weighted_score')
+            p_ratios = p_sum.get('scene_ratios') or {}
+        if not p_ws or p_ws <= 0:
+            continue
+        rel = agg / p_ws
+        pt['vs_parent'] = {
+            'parent_engine': parent_id,
+            'parent_weighted_score': p_ws,
+            'weighted_score_vs_parent': rel,
+            'delta_pct_vs_parent': (rel - 1.0) * 100.0,
+            'scene_ratios_vs_parent': {
+                k: sr / p_ratios[k]
+                for k, sr in (pt.get('ratios') or {}).items()
+                if p_ratios.get(k) and p_ratios[k] > 0
+            },
+        }
+
+
 def _has_live_trace(root):
     trace_dir = root / 'trace'
     try:
@@ -597,7 +706,7 @@ def local_run(root, run_id):
     rows, objects, clipped = journal(safe(root, 'run', 'trajectory.sqlite3'))
     if clipped:
         out['notices'].append(f'Projection capped at the first {MAX_EVENTS:,} journal rows.')
-    seen, measured, comparison, pending = {}, {}, {}, None
+    seen, measured, comparison, pending, build_meta = {}, {}, {}, None, {}
     session, node, node_known, order, reserved = None, 0, True, 0, 0
     unknown = 0
     for ordinal, key, row in rows:
@@ -611,7 +720,16 @@ def local_run(root, run_id):
             out['confirmation_policy'] = confirmation_policy_proj(row)
         elif op == 'engine_registered' and engine:
             iteration = engine_version(out, seen, engine, pin(row.get('parent')))
-            e = event(identity, 'engine_registered', engine=engine, parent=pin(row.get('parent')), iteration=iteration)
+            reg_extra = {}
+            if isinstance(row.get('identical_to_parent'), bool):
+                reg_extra['identical_to_parent'] = row['identical_to_parent']
+                if out['versions'] and out['versions'][-1]['id'] == engine:
+                    out['versions'][-1]['identical_to_parent'] = row['identical_to_parent']
+            if isinstance(row.get('changed_file_count_vs_parent'), int):
+                reg_extra['changed_file_count_vs_parent'] = row['changed_file_count_vs_parent']
+                if out['versions'] and out['versions'][-1]['id'] == engine:
+                    out['versions'][-1]['changed_file_count_vs_parent'] = row['changed_file_count_vs_parent']
+            e = event(identity, 'engine_registered', engine=engine, parent=pin(row.get('parent')), iteration=iteration, **reg_extra)
         elif op == 'worker_reserved' and allowed(row.get('worker_operation'), WORKER_OPS) and engine:
             order += 1
             start, _ = worker_clocks(root, order)
@@ -646,6 +764,16 @@ def local_run(root, run_id):
                           failure=state in FAILURES, cases=q or None, quality_detail=q_detail)
                 if typ == 'develop_measure' and state == 'observed':
                     measured[receipt] = (e, metrics(data.get('scenes')), guardrails_proj(data.get('guardrails')), info)
+                elif typ == 'develop_build' and state == 'built':
+                    bm = {}
+                    if isinstance(data.get('build_mode'), str):
+                        bm['build_mode'] = data['build_mode']
+                    if isinstance(data.get('artifact_reuse'), str):
+                        bm['artifact_reuse'] = data['artifact_reuse']
+                    if pin(data.get('restored_from_build')):
+                        bm['restored_from_build'] = pin(data.get('restored_from_build'))
+                    if bm:
+                        build_meta[receipt] = bm
             else:
                 unknown += 1
                 node_known = False
@@ -701,6 +829,8 @@ def local_run(root, run_id):
                         point['unfinished_count'] = int(unfinished)
                     if row.get('w4_cold_e2e_unobservable'):
                         point['w4_cold_e2e_unobservable'] = True
+                    if isinstance(row.get('vs_parent'), dict):
+                        point['vs_parent'] = dict(row['vs_parent'])
                     out['points'].append(point)
                     comparison[receipt] = point
                     e = event(identity, 'comparison', 'verified', engine=engine, evidence=receipt, point_id=receipt,
@@ -802,6 +932,7 @@ def local_run(root, run_id):
     collect_operator_measurements(out, root, seen)
     annotate_elapsed(out, root)
     out['build_summaries'] = compute_build_summaries(out['points'], out['scoring'])
+    _attach_parent_deltas(out, build_meta)
     if not out['has_trace_content'] and (rows or model_rows):
         out['notices'].append('Trace content not recorded for this run (metadata only).')
     if not model_rows:
@@ -1081,6 +1212,7 @@ def stitch_runs(snapshots, *, lineage_id='all-lineage', label='ALL RUNS (CONTINU
     offsets = {k: 0.0 for k in ('wall_ms', 'effective_ms', 'node_ms', 'input_tokens', 'output_tokens', 'ledger_rmb')}
     prev_snap = None
     event_seq = 0
+    build_meta = {}
 
     for run_idx, snap in enumerate(valid):
         rid = snap['id']
@@ -1141,11 +1273,24 @@ def stitch_runs(snapshots, *, lineage_id='all-lineage', label='ALL RUNS (CONTINU
             if not eid:
                 continue
             parent = pin(v.get('parent'))
-            if eid not in seen_engines:
+            is_new = eid not in seen_engines
+            if is_new:
                 new_engines += 1
-                engine_version(out, seen_engines, eid, parent)
-            else:
-                engine_version(out, seen_engines, eid, parent)
+            idx_v = engine_version(out, seen_engines, eid, parent)
+            if is_new and idx_v is not None and idx_v < len(out['versions']):
+                for mk in ('identical_to_parent', 'changed_file_count_vs_parent'):
+                    if mk in v:
+                        out['versions'][idx_v][mk] = v[mk]
+        for bs in (snap.get('build_summaries') or []):
+            bld = pin(bs.get('build')) if isinstance(bs, dict) else None
+            if not bld:
+                continue
+            bm = {}
+            for mk in ('build_mode', 'artifact_reuse', 'restored_from_build'):
+                if bs.get(mk) is not None:
+                    bm[mk] = bs[mk]
+            if bm:
+                build_meta[bld] = bm
 
         new_points = 0
         for pt in (snap.get('points') or []):
@@ -1239,6 +1384,7 @@ def stitch_runs(snapshots, *, lineage_id='all-lineage', label='ALL RUNS (CONTINU
     if offsets['node_ms'] > 0:
         out['resources']['node_ms'] = int(round(offsets['node_ms']))
     out['build_summaries'] = compute_build_summaries(out['points'], out['scoring'])
+    _attach_parent_deltas(out, build_meta)
     out['notices'].append(
         f'Continuous lineage stitched across {len(valid)} runs ({", ".join(s["id"] for s in valid)}); '
         'duplicate inherited receipts and resources are excluded.'

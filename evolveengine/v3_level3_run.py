@@ -6,7 +6,7 @@ from math import exp, isfinite, log
 import os
 from pathlib import Path
 from subprocess import SubprocessError
-from threading import Event, Lock, RLock, Thread
+from threading import Condition, Event, Lock, RLock, Thread
 from time import monotonic, sleep
 
 from .journal import Journal
@@ -518,27 +518,221 @@ class Run:
             frontier = set().union(*(self.parents.get(node, ()) for node in frontier)) - {None} - seen
         return False
 
-    def add_engine(self, engine, parent=None):
+    def add_engine(self, engine, parent=None, *, diff_summary=None):
         if engine.digest not in self.engines:
             self.engine_order.append(engine.digest)
         self.engines[engine.digest] = engine
         self.parents.setdefault(engine.digest, set()).add(parent)
+        extra = dict(diff_summary) if diff_summary else {}
         with self._record_lock:
             source = self.journal.put('level3_engine', self.contract.to_args(engine))
-            self._event('engine_registered', engine=engine.digest, parent=parent, source_object=source)
+            self._event('engine_registered', engine=engine.digest, parent=parent, source_object=source, **extra)
         return engine.digest
+
+    def _inspect_candidate_vs_parent(self, candidate, parent_engine):
+        base_files = getattr(self.contract, 'base', {}) or {}
+        cand_files = conf_policy._effective_files(candidate, base_files)
+        parent_files = conf_policy._effective_files(parent_engine, base_files)
+        changed = sorted(p for p in (set(cand_files) | set(parent_files)) if cand_files.get(p) != parent_files.get(p))
+        added = [p for p in changed if p not in parent_files]
+        modified_existing = [p for p in changed if p in parent_files and p in cand_files]
+        deleted = [p for p in changed if p not in cand_files]
+        meta_changed = (
+            (getattr(candidate, 'build_args', {}) or {}) != (getattr(parent_engine, 'build_args', {}) or {})
+            or tuple(getattr(candidate, 'python_deps', ()) or ()) != tuple(getattr(parent_engine, 'python_deps', ()) or ())
+            or dict(getattr(candidate, 'assets', {}) or {}) != dict(getattr(parent_engine, 'assets', {}) or {})
+        )
+        identical = (not changed) and (not meta_changed)
+        warning = None
+        if identical:
+            warning = (
+                f'Candidate is identical to parent {parent_engine.digest[:12]} (0 effective file or metadata differences). '
+                'Verify that edited files in /scratch/work were included in candidate_submit paths or parent was set accurately.'
+            )
+        elif added and not modified_existing and not deleted and not meta_changed:
+            if not any(Path(p).name == 'ee_runtime.json' or p.endswith('.pth') or Path(p).name == 'sitecustomize.py'
+                       for p in added):
+                warning = (
+                    f'Candidate only adds {len(added)} new file(s) not present in parent {parent_engine.digest[:12]} '
+                    'with zero modifications to existing callers, imports, or runtime config. Verify whether modified caller files '
+                    'in /scratch/work (or an intended parent candidate) were omitted from candidate_submit.'
+                )
+        summary = dict(
+            changed_files_vs_parent=changed[:64],
+            changed_file_count_vs_parent=len(changed),
+            identical_to_parent=identical,
+        )
+        if warning is not None:
+            summary['warning'] = warning
+        return summary
+
+    def _parent_comparison_summary(self, engine_id, candidate_scene_ratios, candidate_weighted_score):
+        if not self.scoring or not candidate_scene_ratios or candidate_weighted_score is None:
+            return None
+        e0_id = self.e0.digest if self.e0 is not None else None
+        raw_parents = [p for p in sorted(self.parents.get(engine_id, ())) if p is not None and p in self.engines]
+        if not raw_parents:
+            return None
+        non_e0 = [p for p in raw_parents if p != e0_id]
+        parent_id = non_e0[0] if non_e0 else raw_parents[0]
+        if parent_id == e0_id:
+            parent_ws = 1.0
+            parent_ratios = {k: 1.0 for k in candidate_scene_ratios}
+            parent_build_obj = self.builds.get(e0_id)
+            parent_build = parent_build_obj.evidence if parent_build_obj is not None else None
+            parent_pairs = len(self.frozen_e0_references) if self.frozen_e0_references else 1
+        else:
+            parent_build_obj = self.builds.get(parent_id)
+            if parent_build_obj is None:
+                return None
+            parent_build = parent_build_obj.evidence
+            summary_jobs = [*self._frozen_job_rows(), *self.jobs] if self.frozen_e0_references else self.jobs
+            p_sum = business.summarize_build(
+                summary_jobs, parent_id, parent_build,
+                self.score_policy if self.scoring in business.NATURAL_VERSIONS else self.scoring,
+                confirmation_policy=self.confirmation_policy,
+            )
+            parent_ws = p_sum.get('weighted_score')
+            parent_ratios = p_sum.get('scene_ratios') or {}
+            parent_pairs = p_sum.get('pairs', 0)
+            if not parent_ws or parent_ws <= 0 or not parent_ratios:
+                return None
+        ws_vs_parent = candidate_weighted_score / parent_ws
+        ratios_vs_parent = {
+            k: candidate_scene_ratios[k] / parent_ratios[k]
+            for k in candidate_scene_ratios
+            if parent_ratios.get(k) and parent_ratios[k] > 0
+        }
+        return dict(
+            parent_engine=parent_id,
+            parent_build=parent_build,
+            parent_pairs=parent_pairs,
+            parent_weighted_score=parent_ws,
+            weighted_score_vs_parent=ws_vs_parent,
+            delta_pct_vs_parent=(ws_vs_parent - 1.0) * 100.0,
+            scene_ratios_vs_parent=ratios_vs_parent,
+        )
 
     def _can_dispatch(self, cap, count=1):
         return ((self.calls is None or self.calls >= count) and
                 (self.left is None or self.left >= cap * count) and
                 (self.deadline is None or (self.deadline-monotonic())*1000 >= cap * count))
 
-    def _ensure_live_worker_build(self, engine, *, independent=False):
+    def _sync_candidate_assets(self, engine):
+        if not (getattr(engine, 'assets', None) or getattr(engine, 'python_deps', ())):
+            return ()
+        need(self.assets is not None, 'controlled candidate assets require interactive exploration')
+        from .v3_level3_assets import validate_candidate_bindings
+        bindings = validate_candidate_bindings(self.assets.root, engine)
+        if not bindings:
+            return ()
+        sync_fn = getattr(self.worker, 'sync_asset_blob', None)
+        if callable(sync_fn):
+            for sha, sidecar in bindings:
+                sync_fn(sha, self.assets.root / sha, sidecar=sidecar)
+        elif getattr(self.worker, 'asset_store', None) is not None:
+            from base64 import b64encode
+            from .v3_level3_assets import SYNC_CHUNK_BYTES
+            store = self.worker.asset_store
+            for sha, sidecar in bindings:
+                if store.has_blob(sha, need_sidecar=sidecar is not None):
+                    continue
+                blob_path = self.assets.root / sha
+                size = blob_path.stat().st_size
+                if store.has_blob(sha) and sidecar is not None:
+                    store.put_chunk(sha, size, size, '', sidecar=sidecar)
+                    continue
+                offset = 0
+                with blob_path.open('rb') as stream:
+                    while offset < size:
+                        chunk = stream.read(SYNC_CHUNK_BYTES)
+                        next_off = offset + len(chunk)
+                        store.put_chunk(sha, size, offset, b64encode(chunk).decode('ascii'),
+                                        sidecar=sidecar if next_off == size else None)
+                        offset = next_off
+        return bindings
+
+    def _restore_live_worker_build(self, engine, target_build, *, _preserve_authoritative=True):
+        restore_fn = getattr(self.worker, 'restore_build', None)
+        if not callable(restore_fn) or target_build is None or self.worker_invalid:
+            return None
+        target_data = target_build.data or {}
+        if target_data.get('build_mode') != 'independent_cold':
+            return None
+        cap = self.reservations.get('develop_build')
+        if not cap or not self._can_dispatch(cap):
+            return None
+        self._sync_candidate_assets(engine)
+        ev_candidates = [target_build.evidence]
+        orig_ev = target_data.get('restored_from_build')
+        if _digest(orig_ev) and orig_ev not in ev_candidates:
+            ev_candidates.append(orig_ev)
+        restored = None
+        for ev in ev_candidates:
+            try:
+                cand_res = restore_fn(engine, ev, cap)
+            except (ValueError, KeyError, TypeError, OSError, RuntimeError) as exc:
+                self._event('certified_build_restore_fallback', engine=engine.digest,
+                            target_build=ev, error=type(exc).__name__)
+                cand_res = None
+            if cand_res is not None:
+                restored = cand_res
+                break
+        if restored is None:
+            reason = getattr(self.worker, 'last_restore_reason', None) or 'restore_rejected_or_unavailable'
+            self._event('certified_build_restore_fallback', engine=engine.digest,
+                        target_build=target_build.evidence, reason=reason)
+            return None
+        if not (type(restored) is WorkerResult and (restored.engine, restored.operation) == (engine.digest, 'develop_build')
+                and restored.status == 'built' and restored.build is None
+                and type(restored.node_ms) is int and 0 <= restored.node_ms <= cap and _digest(restored.evidence)
+                and (restored.data or {}).get('build_mode') == 'independent_cold'
+                and (restored.data or {}).get('artifact_reuse') == 'verified_certified_reuse'
+                and self.worker.verify(restored) is True):
+            self._event('certified_build_restore_fallback', engine=engine.digest,
+                        target_build=target_build.evidence, reason='invalid_restored_receipt')
+            return None
+        if self.left is not None:
+            self.left -= restored.node_ms
+        if self.calls is not None:
+            self.calls -= 1
+        row = dict(operation='develop_build', engine=engine.digest, reserved_ms=restored.node_ms, status='unsettled')
+        self.jobs.append(row)
+        self._event('worker_reserved', engine=engine.digest, reserved_ms=restored.node_ms,
+                    status='unsettled', worker_operation='develop_build')
+        prior = self.receipts.get(restored.evidence)
+        need(prior is None or prior == restored, 'worker reused a receipt identity with different contents')
+        self.receipts[restored.evidence] = restored
+        row.update(asdict(restored))
+        with self._record_lock:
+            saved = self.journal.put('level3_worker_result', asdict(restored))
+            self._event('worker_settled', evidence=restored.evidence, result_object=saved)
+        self.live_worker_builds[engine.digest] = restored
+        cert = self.is_certified_build(engine.digest, restored)
+        if cert['certified']:
+            row['build_certification'] = cert
+            self._event('build_certified', engine=engine.digest, build=restored.evidence, **cert)
+        if not _preserve_authoritative or engine.digest not in self.builds:
+            self.builds[engine.digest] = restored
+        return restored
+
+    def _ensure_live_worker_build(self, engine, *, independent=False, _preserve_authoritative=True):
         """Stage a live build on the current Worker without clobbering an authoritative inherited build."""
         live = self.live_worker_builds.get(engine.digest)
         if live is not None and (not independent or (live.data or {}).get('build_mode') == 'independent_cold'):
+            if not _preserve_authoritative:
+                self.builds[engine.digest] = live
             return live
-        res = self.develop('develop_build', engine, independent=independent, _preserve_authoritative=True)
+        authoritative = self.builds.get(engine.digest)
+        is_authoritative_cold = (authoritative is not None
+                                 and (authoritative.data or {}).get('build_mode') == 'independent_cold')
+        if is_authoritative_cold:
+            restored = self._restore_live_worker_build(engine, authoritative,
+                                                       _preserve_authoritative=_preserve_authoritative)
+            if restored is not None:
+                return restored
+        res = self.develop('develop_build', engine, independent=independent or is_authoritative_cold,
+                           _preserve_authoritative=_preserve_authoritative)
         need(res.get('status') == 'built', 'unable to stage live Worker build for inherited engine')
         return self.live_worker_builds[engine.digest]
 
@@ -574,6 +768,18 @@ class Run:
                 build = next((self.live_worker_builds[item] for item in level if item in self.live_worker_builds), None)
                 if build is not None:
                     break
+                # Check this same closest ancestor level for an inherited certified/built ancestor
+                # before walking further up toward grandparent E0 (which is always in live_worker_builds).
+                cold_anc = next((item for item in level
+                                 if item in self.builds and item in self.engines
+                                 and (self.builds[item].data or {}).get('build_mode') == 'independent_cold'), None)
+                chosen_anc = cold_anc or next((item for item in level if item in self.builds and item in self.engines), None)
+                if chosen_anc is not None:
+                    build = self._ensure_live_worker_build(
+                        self.engines[chosen_anc],
+                        independent=((self.builds[chosen_anc].data or {}).get('build_mode') == 'independent_cold'),
+                    )
+                    break
                 visited.update(level)
                 ancestors = set().union(*(self.parents.get(item, set()) for item in level)) - {None}
         need(op == 'develop_build' or build is not None, 'candidate must be built before this operation')
@@ -584,12 +790,7 @@ class Run:
         qualified = self.qualified.get(engine.digest)
         need(op != 'develop_measure' or stress or screen or qualified is not None and qualified.build == build.evidence,
              'scoring requires quality acceptance for the loaded build')
-        if op == 'develop_build' and (getattr(engine, 'assets', None) or getattr(engine, 'python_deps', ())):
-            need(self.assets is not None, 'controlled candidate assets require interactive exploration')
-            from .v3_level3_assets import validate_candidate_bindings
-            bindings = validate_candidate_bindings(self.assets.root, engine)
-        else:
-            bindings = ()
+        bindings = self._sync_candidate_assets(engine) if op == 'develop_build' else ()
         if self.left is not None:
             self.left -= cap
             self.calls -= 1
@@ -607,30 +808,7 @@ class Run:
         self._event('worker_reserved', **{k:v for k,v in row.items() if k != 'operation'}, worker_operation=op)
         try:
             if bindings:
-                sync_fn = getattr(self.worker, 'sync_asset_blob', None)
-                if callable(sync_fn):
-                    for sha, sidecar in bindings:
-                        sync_fn(sha, self.assets.root / sha, sidecar=sidecar)
-                elif getattr(self.worker, 'asset_store', None) is not None:
-                    from base64 import b64encode
-                    from .v3_level3_assets import SYNC_CHUNK_BYTES
-                    store = self.worker.asset_store
-                    for sha, sidecar in bindings:
-                        if store.has_blob(sha, need_sidecar=sidecar is not None):
-                            continue
-                        blob_path = self.assets.root / sha
-                        size = blob_path.stat().st_size
-                        if store.has_blob(sha) and sidecar is not None:
-                            store.put_chunk(sha, size, size, '', sidecar=sidecar)
-                            continue
-                        offset = 0
-                        with blob_path.open('rb') as stream:
-                            while offset < size:
-                                chunk = stream.read(SYNC_CHUNK_BYTES)
-                                next_off = offset + len(chunk)
-                                store.put_chunk(sha, size, offset, b64encode(chunk).decode('ascii'),
-                                                sidecar=sidecar if next_off == size else None)
-                                offset = next_off
+                pass  # synced in _sync_candidate_assets above before leasing cap
             if sample is not None:
                 result=self.worker.sampling(engine,build,cap,sample)
                 need(result.data.get('challenge')==sample and result.status in ('sampled','insufficient_evidence'),'unbound milestone draw')
@@ -736,6 +914,11 @@ class Run:
                    else None)
             out = dict(asdict(result), scoring=False)
             if est is not None:
+                vs_parent = self._parent_comparison_summary(
+                    engine.digest, est.get('estimated_scene_ratios'), est.get('estimated_weighted_score'),
+                )
+                if vs_parent is not None:
+                    est['vs_parent'] = vs_parent
                 row['screen_vs_frozen_e0'] = est
                 out['screen_vs_frozen_e0'] = est
             return out
@@ -798,6 +981,7 @@ class Run:
             scoring_version=self.scoring,
             weighted_score=business.weighted_score(comparison['scene_ratios'], self.score_policy['weight_percent']),
         )
+        vs_parent = self._parent_comparison_summary(engine.digest, comparison['scene_ratios'], comparison['weighted_score'])
         if self.scoring in business.WORKBUDDY_VERSIONS:
             sla = business.workbuddy_sla_summary(trial.data.get('scenes') or {}, trial.data.get('guardrails'))
             if sla:
@@ -808,7 +992,8 @@ class Run:
         with self._record_lock:
             self.lifecycle.record_measure(qualified, trial.evidence)
         self.measurements[engine.digest, trial.build] = trial.evidence
-        self._event('development_comparison', engine=engine.digest, **comparison)
+        self._event('development_comparison', engine=engine.digest, **comparison,
+                    **({'vs_parent': vs_parent} if vs_parent is not None else {}))
         if self.weight_audit:
             record = self.historical_best()
             if record and record['weighted_score'] > self.audited_best_scores.get((record['engine'], record['build']), float('-inf')):
@@ -826,7 +1011,8 @@ class Run:
         if best != self.recorded_best:
             self._event('business_best_updated', best=best)
             self.recorded_best = best
-        return dict(**asdict(trial), performance=comparison, qualification=self.business_summary(engine.digest))
+        perf_out = dict(comparison, vs_parent=vs_parent) if vs_parent is not None else comparison
+        return dict(**asdict(trial), performance=perf_out, qualification=self.business_summary(engine.digest))
 
     def measure_pair(self, engine):
         if self.scoring and self.frozen_e0_references:
@@ -881,6 +1067,7 @@ class Run:
                 scoring_version=self.scoring,
                 weighted_score=business.weighted_score(comparison['scene_ratios'], self.score_policy['weight_percent']),
             )
+            vs_parent = self._parent_comparison_summary(engine.digest, comparison['scene_ratios'], comparison['weighted_score'])
             if self.scoring in business.WORKBUDDY_VERSIONS:
                 sla = business.workbuddy_sla_summary(trial.data.get('scenes') or {}, trial.data.get('guardrails'))
                 if sla:
@@ -889,7 +1076,8 @@ class Run:
                 comparison['gain_status'] = weights.PROVISIONAL
             candidate['performance'] = comparison
             self.measurements[engine.digest, trial.build] = trial.evidence
-            self._event('development_comparison', engine=engine.digest, **comparison)
+            self._event('development_comparison', engine=engine.digest, **comparison,
+                        **({'vs_parent': vs_parent} if vs_parent is not None else {}))
             if self.weight_audit:
                 record = self.historical_best()
                 if record and record['weighted_score'] > self.audited_best_scores.get((record['engine'], record['build']), float('-inf')):
@@ -907,7 +1095,8 @@ class Run:
             if best != self.recorded_best:
                 self._event('business_best_updated', best=best)
                 self.recorded_best = best
-            return dict(**asdict(trial), performance=comparison, qualification=self.business_summary(engine.digest))
+            perf_out = dict(comparison, vs_parent=vs_parent) if vs_parent is not None else comparison
+            return dict(**asdict(trial), performance=perf_out, qualification=self.business_summary(engine.digest))
         baseline = self.develop(op, self.e0, timing_pair=pair)
         if baseline['status'] != 'observed':
             return dict(status='insufficient_evidence', reason='paired_reference_not_observed', reference=baseline['evidence'])
@@ -937,11 +1126,16 @@ class Run:
             if not (cert['certified'] and mounted_live):
                 if cancelled is not None and cancelled.is_set():
                     return self.business_summary(engine.digest)
-                cold = self.develop('develop_build', engine, independent=True)
-                if cold['status'] != 'built':
-                    return dict(self.business_summary(engine.digest), status='cold_build_failed', cold_build=cold)
-                build = self.builds[engine.digest]
-                cert = self.is_certified_build(engine.digest, build)
+                if cert['certified'] and (build.data or {}).get('build_mode') == 'independent_cold':
+                    self._ensure_live_worker_build(engine, independent=True, _preserve_authoritative=False)
+                    build = self.builds[engine.digest]
+                    cert = self.is_certified_build(engine.digest, build)
+                else:
+                    cold = self.develop('develop_build', engine, independent=True)
+                    if cold['status'] != 'built':
+                        return dict(self.business_summary(engine.digest), status='cold_build_failed', cold_build=cold)
+                    build = self.builds[engine.digest]
+                    cert = self.is_certified_build(engine.digest, build)
             qualified = self.qualified.get(engine.digest)
             if qualified is None or qualified.build != build.evidence:
                 if cancelled is not None and cancelled.is_set():
@@ -990,6 +1184,9 @@ class Run:
                                cold_over_incremental=ratio_vs_inc)
             if cert.get('certified'):
                 summary = dict(summary, build_certification=cert)
+            vs_parent = self._parent_comparison_summary(engine.digest, summary.get('scene_ratios'), summary.get('weighted_score'))
+            if vs_parent is not None:
+                summary = dict(summary, vs_parent=vs_parent)
             return summary
         count = max(0, business.MIN_PAIRS - summary['pairs'])
         if count == 0:
@@ -1281,6 +1478,9 @@ class Run:
         synchronous_worker = Event()
         worker_routes = OPS | {'develop_screen','develop_stress','confirm_performance','confirm_cold_build','diagnostic_submit'}
 
+        def _public_job_view(job_row):
+            return {k: v for k, v in job_row.items() if k not in {'lock', 'cond', 'cancel'}}
+
         def execute(op, args):
             nonlocal active, background
             if op in {'job_status','job_cancel'} and self.scoring:
@@ -1291,7 +1491,7 @@ class Run:
                         if job['operation'] != 'confirm_performance':
                             return 409, dict(status='single_worker_operation_in_flight')
                         job['cancel'].set()
-                    return 200, {k: v for k, v in job.items() if k not in {'lock','cancel'}}
+                    return 200, _public_job_view(job)
             need(self.pending is None and not self.worker_invalid and (self.deadline is None or monotonic() < self.deadline), 'segment ended or unavailable')
             busy = background is not None and background.is_alive()
             if busy and op == 'artifact_query':
@@ -1309,7 +1509,9 @@ class Run:
                 name, values = args['operation'], args['arguments']
                 self._preflight_background(name, values)
                 active = f'{segment}-{len(jobs)+1}'
-                job = dict(job=active, operation=name, status='running', lock=Lock(), cancel=Event())
+                job_lock = Lock()
+                job = dict(job=active, operation=name, status='running', lock=job_lock,
+                           cond=Condition(job_lock), cancel=Event())
                 jobs[active] = job
 
                 def execute_job():
@@ -1329,9 +1531,10 @@ class Run:
                         status, result = 500, dict(error=type(exc).__name__)
                         detail = exception_details(exc)
                     finally:
-                        with job['lock']:
+                        with job['cond']:
                             job.update(status='settled' if 200 <= status < 300 else 'failed', http_status=status,
                                        result=result, stop_requested=job['cancel'].is_set())
+                            job['cond'].notify_all()
                         if audit is not None:
                             audit(event='background_finished',tool=name,job=job['job'],status=status,
                                   duration_ms=round((monotonic()-start)*1000),**detail)
@@ -1340,7 +1543,9 @@ class Run:
                 try:
                     background.start()
                 except Exception as exc:
-                    job.update(status='failed', http_status=500, result=dict(error=type(exc).__name__))
+                    with job['cond']:
+                        job.update(status='failed', http_status=500, result=dict(error=type(exc).__name__))
+                        job['cond'].notify_all()
                     background = None
                     raise
                 return 202, dict(job=active, operation=name, status='running')
@@ -1366,6 +1571,41 @@ class Run:
         closed = Event()
 
         def dispatch(op, args):
+            if op == 'job_wait':
+                timeout = None
+                with lock:
+                    try:
+                        need(not closed.is_set() and self.pending is None
+                             and (self.deadline is None or monotonic() < self.deadline),
+                             'segment ended or unavailable')
+                        need(bool(self.scoring), 'unsupported job operation')
+                        need(type(args) is dict and {'job'} <= set(args) <= {'job', 'timeout_seconds'}
+                             and type(args['job']) is str and args['job'] in jobs,
+                             'unknown segment job')
+                        if args.get('timeout_seconds') is not None:
+                            timeout = args['timeout_seconds']
+                            need(type(timeout) in (int, float) and not isinstance(timeout, bool)
+                                 and isfinite(timeout) and 0 < timeout <= 7200,
+                                 'invalid job_wait timeout_seconds')
+                        job = jobs[args['job']]
+                    except (ValueError, KeyError, TypeError, PermissionError) as exc:
+                        return refused(op, exc)
+                wait_until = monotonic() + float(timeout) if timeout is not None else None
+                if self.deadline is not None:
+                    wait_until = self.deadline if wait_until is None else min(wait_until, self.deadline)
+                with job['cond']:
+                    while job['status'] == 'running' and not closed.is_set():
+                        if wait_until is None:
+                            job['cond'].wait(timeout=0.5)
+                        else:
+                            rem = wait_until - monotonic()
+                            if rem <= 0:
+                                break
+                            job['cond'].wait(timeout=min(0.5, rem))
+                    view = _public_job_view(job)
+                    seg_closed = closed.is_set()
+                    timed_out = view['status'] == 'running' and not seg_closed
+                    return 200, dict(view, timed_out=timed_out, segment_closed=seg_closed)
             with lock:
                 need(not closed.is_set() and self.pending is None and (not self.worker_invalid or op == 'job_status')
                      and (self.deadline is None or monotonic() < self.deadline), 'segment ended or unavailable')
@@ -1386,6 +1626,9 @@ class Run:
             # cannot be killed in-process; report uncertainty instead of hanging
             # here or handing off while it can still mutate the old segment.
             closed.set()
+            for pending_job in list(jobs.values()):
+                with pending_job['cond']:
+                    pending_job['cond'].notify_all()
             if lock.acquire(timeout=1):
                 try:
                     upload.close()
@@ -1559,13 +1802,15 @@ class Run:
         if op == 'candidate_submit':
             base = args.get('parent', parent)
             changes = {k:v for k,v in args.items() if k != 'parent'}
-            candidate = self.contract.from_parent(self.engines[base], changes)
+            parent_engine = self.engines[base]
+            candidate = self.contract.from_parent(parent_engine, changes)
             if self.assets is not None and (candidate.assets or candidate.python_deps):
                 from .v3_level3_assets import validate_candidate_bindings
                 validate_candidate_bindings(self.assets.root, candidate)
-            cid = self.add_engine(candidate, base)
+            diff_summary = self._inspect_candidate_vs_parent(candidate, parent_engine)
+            cid = self.add_engine(candidate, base, diff_summary=diff_summary)
             self.latest_submitted_engine = cid
-            return 200, dict(engine=cid, parent=base)
+            return 200, dict(engine=cid, parent=base, **diff_summary)
         if op == 'harness_submit':
             need(set(args) == {'files', 'load'} and type(args['files']) is dict
                  and all(type(v) is str for v in args['files'].values()),
@@ -1643,6 +1888,21 @@ class Run:
                        if self.protocol_change_notice is not None else {}),
                 )
                 if self.scoring in business.WORKBUDDY_V3_VERSIONS:
+                    policy_desc = (
+                        'confirm_performance {engine} ('
+                        + (
+                            'certified pure runtime-config (ee_runtime.json) overlay over a live/restored certified independent_cold ancestor reuses the compiled binary without a cold rebuild; source/native/Python changes trigger independent_cold build + develop_quality; '
+                            if self.confirmation_policy['allow_runtime_reuse_certification']
+                            else 'independent_cold build + develop_quality; '
+                        )
+                        + f"{business.CONFIRM_PAIRS_V3} confirmation B+ passes vs frozen E0 pairs 1 & 2 with authenticity replay -> eligible"
+                        + (
+                            '; milestone sampling deferred to final_nomination'
+                            if self.confirmation_policy['sampling_trigger'] == 'final_nomination_only'
+                            else '; milestone sampling runs on historical_best and final_nomination'
+                        )
+                        + ')'
+                    )
                     scoring_extras['environment_facts'] = dict(
                         hardware=dict(
                             gpu='NVIDIA GB10 (Blackwell SM12.1 / sm_121a)',
@@ -1673,11 +1933,17 @@ class Run:
                             error_diagnostics='failed develop_build returns error_summary and error_artifact (read full sanitized log via artifact_query view="read")',
                         ),
                         local_helpers=['python_syntax_check {engine} | {files}'],
+                        background_jobs=dict(
+                            submit='submit_job {operation, arguments}',
+                            wait='job_wait {job, timeout_seconds?} (event-driven terminal completion wait; prefer over sleep polling)',
+                            status='job_status {job}',
+                            cancel='job_cancel {job}',
+                        ),
                         evaluation_tiers=dict(
                             tier0_mandatory='develop_build (incremental) -> develop_quality (16K/64K logprob + E0 trajectory parity)',
-                            tier1_fast_screen='develop_screen {engine} (~5m 1-wave non-scoring screen vs frozen E0 pair 1 + decode_concurrency_curves)',
-                            tier2_exploration='develop_measure {engine} (~17m single-pass full B+ vs frozen E0 pair 1; provisional_needs_confirmation; branch child candidates freely)',
-                            tier3_confirmation='confirm_performance {engine} (Scheme 2: independent_cold build + develop_quality + 2 cold-build B+ passes vs frozen E0 pairs 1 & 2 with authenticity replay -> eligible)',
+                            tier1_fast_screen='develop_screen {engine} (~5m 1-wave non-scoring screen vs frozen E0 pair 1 + vs_parent + decode_concurrency_curves)',
+                            tier2_exploration='develop_measure {engine} (~17m single-pass full B+ vs frozen E0 pair 1 + vs_parent; provisional_needs_confirmation; branch child candidates freely)',
+                            tier3_confirmation=policy_desc,
                         ),
                     )
             return 200, dict(**scoring_extras,

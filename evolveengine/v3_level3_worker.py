@@ -6,11 +6,13 @@ never receive the observation directory, evidence pins, or collector handles.
 from dataclasses import asdict, dataclass, replace
 import json
 from pathlib import Path
+import re
 from secrets import token_hex
+import shutil
 from time import monotonic
 
 from .v3_harness import canonical, digest
-from .v3_level3_build import BuildRequest, CleanupUncertain, verify_artifacts
+from .v3_level3_build import BuildError, BuildReceipt, BuildRequest, CleanupUncertain, FileHash, verify_artifacts
 from .v3_level3_components import ComponentReceipt, build_components, changed_components
 from .v3_level3_deploy import stage_deployment
 from .v3_level3_evidence import EvidencePolicy, file_sha256, validate_evidence
@@ -96,7 +98,7 @@ class NativeWorker:
 
     def __init__(self, root, contract, native, service, *, exclusive, collect, diagnostic=None,
                  native_variant='sm100', independent_cold=False, timing_max=MAX_PAIRS,
-                 single_arch_sm100=False, asset_resolver=None):
+                 single_arch_sm100=False, asset_resolver=None, prior_worker_roots=None):
         root = Path(root).resolve()
         root.mkdir(mode=0o700,parents=False,exist_ok=False)
         need(native_variant in ('sm90','sm100'), 'unregistered Native variant')
@@ -105,8 +107,9 @@ class NativeWorker:
         self.diagnostic = diagnostic
         self.independent_cold = independent_cold is True
         self.timing_max = timing_max
-        self.single_arch_sm100 = bool(single_arch_sm100 or getattr(native, 'bf16_gb10', False))
+        self.single_arch_sm100 = bool(single_arch_sm100 or getattr(native, 'bf16_gb100', False) or getattr(native, 'bf16_gb10', False))
         self.asset_resolver = asset_resolver
+        self.prior_worker_roots = tuple(Path(p).resolve() for p in prior_worker_roots) if prior_worker_roots else None
         self.records,self.deployments,self.diagnostics = {},{},{}
         self.build_logs = {}
         self.built_engines = {}
@@ -227,6 +230,148 @@ class NativeWorker:
     def independent_build(self, engine, cap):
         """Controller-only final verification. Bypass bootstrap, parent components and ccache."""
         return self._execute('develop_build',engine,None,cap,independent=True)
+
+    def _candidate_prior_roots(self):
+        current_root = self.root.parent
+        roots = []
+        if self.prior_worker_roots is not None:
+            candidates = self.prior_worker_roots
+        else:
+            parent_dir = current_root.parent
+            candidates = sorted(p.resolve() for p in parent_dir.iterdir() if p.is_dir()) if parent_dir.is_dir() else ()
+        seen = set()
+        for cand in candidates:
+            if cand == current_root or cand in seen or not cand.is_dir():
+                continue
+            seen.add(cand)
+            roots.append(cand)
+        return roots
+
+    def restore_certified_build(self, engine, archived_evidence, cap):
+        """Cryptographically verify and stage a prior host-local independent_cold build without recompiling."""
+        if self.quarantined or type(cap) is not int or cap <= 0 or not _hex(archived_evidence):
+            return None, 'restore_unavailable_or_invalid_args'
+        matches = []
+        for prior_root in self._candidate_prior_roots():
+            dev_dir = prior_root / 'development'
+            search_dir = dev_dir if dev_dir.is_dir() else prior_root
+            for res_path in sorted(search_dir.glob('job-*/result.json')):
+                try:
+                    if res_path.is_symlink() or not res_path.is_file() or res_path.stat().st_size > 262144:
+                        continue
+                    if file_sha256(res_path) == archived_evidence:
+                        matches.append((prior_root, res_path))
+                except OSError:
+                    continue
+        if len(matches) != 1:
+            return None, 'prior_build_not_found' if not matches else 'ambiguous_prior_build'
+        prior_root, res_path = matches[0]
+        prior_job = res_path.parent
+        dest_job = self.root / ('job-' + token_hex(12))
+        began = monotonic()
+        try:
+            raw_row = json.loads(res_path.read_bytes())
+            public = raw_row.get('data') or {}
+            if (raw_row.get('operation') != 'develop_build'
+                    or raw_row.get('engine') != engine.digest
+                    or raw_row.get('status') != 'built'
+                    or raw_row.get('build') is not None
+                    or public.get('build_mode') != 'independent_cold'
+                    or public.get('environment_sha256') != self.native.environment_sha256):
+                return None, 'prior_receipt_metadata_mismatch'
+            nb_path = prior_job / 'native-build.json'
+            if nb_path.is_symlink() or not nb_path.is_file() or nb_path.stat().st_size > 4 * 1024 * 1024:
+                return None, 'missing_native_build_metadata'
+            metadata = json.loads(nb_path.read_bytes())
+            job_name = metadata.get('job')
+            if not (isinstance(job_name, str) and re.fullmatch(r'ee-native-[0-9a-f]{32}', job_name)):
+                return None, 'invalid_native_job_name'
+            request = BuildRequest.from_contract(self.contract, engine, mode='independent_cold')
+            expected_source = (
+                self.native._source_identity(request, monotonic() + 60)
+                if hasattr(self.native, '_source_identity')
+                else metadata.get('source')
+            )
+            expected_executor = getattr(self.native, 'executor_kind', 'local_docker')
+            if (metadata.get('image') != self.native.image
+                    or metadata.get('source') != expected_source
+                    or metadata.get('status') != 'built'
+                    or metadata.get('limits') != asdict(self.native.limits)
+                    or metadata.get('recipe') != request.build_args_json.decode()
+                    or metadata.get('executor') != expected_executor
+                    or metadata.get('cache_in') is not None
+                    or metadata.get('cache_out') is not None):
+                return None, 'native_build_identity_mismatch'
+            artifact_dir = prior_root / 'build-store' / 'artifacts' / job_name
+            if not artifact_dir.is_dir() or artifact_dir.is_symlink() or artifact_dir.resolve(strict=True) != artifact_dir:
+                return None, 'missing_or_redirected_artifact_dir'
+            artifacts = tuple(FileHash(**item) for item in metadata['artifacts'])
+            receipt = BuildReceipt(
+                job_name, engine.digest, expected_source, self.native.environment_sha256,
+                self.native.image, 'independent_cold', 'built', int(public.get('build_ms') or 0),
+                None, None, artifacts=artifacts, artifact_dir=artifact_dir, limits=self.native.limits,
+                source_revision=request.revision, source_archive_sha256=request.archive_sha256,
+                build_args_json=request.build_args_json, executor_kind=expected_executor,
+            )
+            if receipt.artifact_hashes != public.get('wheels'):
+                return None, 'wheel_hashes_mismatch'
+            verify_artifacts(receipt)
+
+            has_bound_assets = bool(getattr(engine, 'assets', None) or getattr(engine, 'python_deps', ()))
+            if has_bound_assets and self.asset_resolver is None:
+                return None, 'missing_asset_resolver'
+            dest_job.mkdir(mode=0o700)
+            deps_dir, python_deps, asset_mounts = (
+                self.asset_resolver(engine, dest_job) if has_bound_assets else (None, (), ())
+            )
+            deployment = stage_deployment(
+                receipt, dest_job / 'deployment', single_arch_sm100=self.single_arch_sm100,
+                deps_dir=deps_dir, python_deps=python_deps, asset_mounts=asset_mounts,
+            )
+            from .v3_level3_startup import PATH, VERSION
+            from .v3_level3_deploy import launch_args
+            config = dict(engine.edits).get(PATH, b'')
+            elapsed = max(0, int((monotonic() - began) * 1000))
+            if elapsed > cap:
+                shutil.rmtree(dest_job, ignore_errors=True)
+                return None, 'restore_exceeded_cap'
+            restored_public = dict(
+                build_mode='independent_cold',
+                build_ms=elapsed,
+                archived_build_ms=public.get('build_ms'),
+                environment_sha256=self.native.environment_sha256,
+                deployment=deployment.identity,
+                wheels=receipt.artifact_hashes,
+                artifact_reuse='verified_certified_reuse',
+                restored_from_build=archived_evidence,
+                restored_from_node_ms=raw_row.get('node_ms'),
+            )
+            if deployment and config:
+                deployment = replace(deployment, runtime_config=config)
+                restored_public['runtime'] = dict(
+                    protocol=VERSION, source_sha256=digest(config),
+                    argv=list(launch_args(self.service.spec, deployment)),
+                )
+            if deployment.identity != public.get('deployment'):
+                shutil.rmtree(dest_job, ignore_errors=True)
+                return None, 'deployment_identity_mismatch'
+            deployment.verify()
+            self._save(dest_job / 'reservation.json',
+                       dict(operation='develop_build', candidate=engine.digest, cap_ms=cap,
+                            build=None, independent_cold=True, restored_from_build=archived_evidence))
+            fields = dict(engine=engine.digest, operation='develop_build', status='built',
+                          node_ms=elapsed, build=None, data=restored_public)
+            record = dict(**fields, deployment=deployment.identity,
+                          observation_pin=None, observation_unavailable=False)
+            address = self._save(dest_job / 'result.json', record)
+            result = WorkerResult(**fields, evidence=address)
+            self.records[address] = (dest_job, result, receipt, deployment, None, None, False)
+            self.deployments[address] = deployment
+            self.built_engines[engine.digest] = engine
+            return result, None
+        except (BuildError, OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
+            shutil.rmtree(dest_job, ignore_errors=True)
+            return None, f'restore_verification_failed:{type(exc).__name__}'
 
     def _execute(self, op, engine, build, cap, *, pair_index=None, independent=False, stress=False,
                  verify_replay=True, screen=False):

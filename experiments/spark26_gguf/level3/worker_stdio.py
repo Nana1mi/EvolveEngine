@@ -507,6 +507,8 @@ def make_worker(root, settings, registration, lease, lease_pin, *, scope, contro
                 quality = collectors['develop_quality']
                 quality.sampling_enabled = 'chat_workload' not in controls
                 quality.policy = replace(quality.policy, sampling_required=quality.sampling_enabled)
+    if controls and controls.get('prior_worker_roots'):
+        options['prior_worker_roots'] = controls['prior_worker_roots']
     worker = worker_type(root/'development',contract,backend,svc,exclusive=pinned,diagnostic=diagnostic,
                          collect=lambda op,*a,**kw:collectors[op](op,*a,**kw), **options)
     if getattr(worker, 'asset_store', None) is None:
