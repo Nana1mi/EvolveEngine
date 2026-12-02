@@ -114,7 +114,7 @@ def system_for(config):
     )
     _eval_guide = (
         'Use the 3-tier evaluation workflow against frozen pre-calibrated E0 (no live E0 re-timing overhead): '
-        '(1) candidate_submit diffs strictly against parent (default workspace_base; include modified callers/config or specify parent explicitly) followed by mandatory develop_build + develop_quality (~4m); '
+        '(1) inspect /scratch/work diffs with workspace_status {parent?} or preview with candidate_submit {..., dry_run:true}; candidate_submit diffs strictly against parent (default workspace_base; include modified callers/config or specify parent explicitly, and watch omitted_dirty_files for unintended omissions while intentional splits remain allowed) followed by mandatory develop_build + develop_quality (~4m); '
         '(2) optional develop_screen {engine} (~5m 1-wave non-scoring screen returning screen_vs_frozen_e0 + vs_parent ratios and decode_concurrency_curves) '
         'or develop_measure {engine} (~17m single-pass full B+ vs frozen E0 pair 1 + vs_parent -> provisional_needs_confirmation; freely stack child candidates via candidate_submit {parent}); '
         + _confirm_desc +

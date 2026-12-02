@@ -529,7 +529,92 @@ class Run:
             self._event('engine_registered', engine=engine.digest, parent=parent, source_object=source, **extra)
         return engine.digest
 
-    def _inspect_candidate_vs_parent(self, candidate, parent_engine):
+    @staticmethod
+    def _validate_work_changes(work_changes):
+        if work_changes is None:
+            return None
+        need(type(work_changes) is dict and set(work_changes) <= {'changed', 'deleted'},
+             'invalid workspace diff payload')
+        changed = work_changes.get('changed', {})
+        deleted = work_changes.get('deleted', [])
+        need(type(changed) is dict and type(deleted) is list and len(changed) + len(deleted) <= 4000,
+             'invalid workspace diff entries')
+
+        def _rel(p):
+            return (type(p) is str and 0 < len(p) <= 512 and '\\' not in p and not p.startswith('/')
+                    and all(seg not in ('', '.', '..') for seg in p.split('/')))
+
+        clean_changed = {}
+        for p, h in changed.items():
+            need(_rel(p) and _digest(h), 'invalid changed workspace entry')
+            clean_changed[p] = h
+        for p in deleted:
+            need(_rel(p) and p not in clean_changed, 'invalid deleted workspace entry')
+        clean_deleted = sorted(set(deleted))
+        need(len(clean_deleted) == len(deleted), 'duplicate deleted workspace entry')
+        return dict(changed=clean_changed, deleted=clean_deleted)
+
+    def _inspect_workspace_vs_parent(self, workspace_base_id, parent_engine, work_changes, *, candidate=None):
+        wc = self._validate_work_changes(work_changes)
+        base_files = getattr(self.contract, 'base', {}) or {}
+        ws_files = conf_policy._effective_files(self.engines[workspace_base_id], base_files)
+        parent_files = conf_policy._effective_files(parent_engine, base_files)
+        changed_map = wc['changed'] if wc is not None else {}
+        deleted_set = set(wc['deleted']) if wc is not None else set()
+
+        dirty_vs_ws = []
+        dirty_vs_parent = {}
+        already_in_parent = []
+        for p, w_sha in sorted(changed_map.items()):
+            dirty_vs_ws.append(dict(path=p, kind='added' if p not in ws_files else 'modified'))
+            p_raw = parent_files.get(p)
+            p_sha = digest(p_raw) if p_raw is not None else None
+            if w_sha == p_sha:
+                already_in_parent.append(p)
+            else:
+                dirty_vs_parent[p] = ('added' if p_sha is None else 'modified', w_sha)
+        for p in sorted(deleted_set):
+            dirty_vs_ws.append(dict(path=p, kind='deleted'))
+            if p not in parent_files:
+                already_in_parent.append(p)
+            else:
+                dirty_vs_parent[p] = ('deleted', None)
+        dirty_vs_ws.sort(key=lambda item: item['path'])
+
+        parent_differs = []
+        for p in sorted((set(parent_files) | set(ws_files)) - set(changed_map) - deleted_set):
+            if parent_files.get(p) != ws_files.get(p):
+                kind = ('added_in_parent' if p not in ws_files
+                        else 'deleted_in_parent' if p not in parent_files
+                        else 'modified_in_parent')
+                parent_differs.append(dict(path=p, kind=kind))
+
+        omitted = None
+        if candidate is not None and wc is not None:
+            cand_files = conf_policy._effective_files(candidate, base_files)
+            omitted = []
+            for p, (kind, w_sha) in sorted(dirty_vs_parent.items()):
+                c_raw = cand_files.get(p)
+                c_sha = digest(c_raw) if c_raw is not None else None
+                if c_sha != w_sha:
+                    omitted.append(dict(path=p, kind=kind))
+
+        return dict(
+            workspace_base=workspace_base_id,
+            selected_parent=parent_engine.digest,
+            clean_vs_parent=(len(dirty_vs_parent) == 0),
+            dirty_files_vs_workspace_base=dirty_vs_ws[:64],
+            dirty_file_count_vs_workspace_base=len(dirty_vs_ws),
+            dirty_files_vs_parent=[dict(path=p, kind=k) for p, (k, _) in sorted(dirty_vs_parent.items())][:64],
+            dirty_file_count_vs_parent=len(dirty_vs_parent),
+            already_in_parent_files=sorted(already_in_parent)[:64],
+            already_in_parent_file_count=len(already_in_parent),
+            parent_differs_from_workspace_base=parent_differs[:64],
+            parent_differs_from_workspace_base_count=len(parent_differs),
+            omitted=omitted,
+        )
+
+    def _inspect_candidate_vs_parent(self, candidate, parent_engine, *, workspace_base_id=None, work_changes=None):
         base_files = getattr(self.contract, 'base', {}) or {}
         cand_files = conf_policy._effective_files(candidate, base_files)
         parent_files = conf_policy._effective_files(parent_engine, base_files)
@@ -543,16 +628,16 @@ class Run:
             or dict(getattr(candidate, 'assets', {}) or {}) != dict(getattr(parent_engine, 'assets', {}) or {})
         )
         identical = (not changed) and (not meta_changed)
-        warning = None
+        warnings = []
         if identical:
-            warning = (
+            warnings.append(
                 f'Candidate is identical to parent {parent_engine.digest[:12]} (0 effective file or metadata differences). '
                 'Verify that edited files in /scratch/work were included in candidate_submit paths or parent was set accurately.'
             )
         elif added and not modified_existing and not deleted and not meta_changed:
             if not any(Path(p).name == 'ee_runtime.json' or p.endswith('.pth') or Path(p).name == 'sitecustomize.py'
                        for p in added):
-                warning = (
+                warnings.append(
                     f'Candidate only adds {len(added)} new file(s) not present in parent {parent_engine.digest[:12]} '
                     'with zero modifications to existing callers, imports, or runtime config. Verify whether modified caller files '
                     'in /scratch/work (or an intended parent candidate) were omitted from candidate_submit.'
@@ -562,8 +647,28 @@ class Run:
             changed_file_count_vs_parent=len(changed),
             identical_to_parent=identical,
         )
-        if warning is not None:
-            summary['warning'] = warning
+        if work_changes is not None and workspace_base_id is not None:
+            ws_info = self._inspect_workspace_vs_parent(
+                workspace_base_id, parent_engine, work_changes, candidate=candidate,
+            )
+            omitted = ws_info['omitted'] or []
+            summary['omitted_dirty_files'] = omitted[:64]
+            summary['omitted_dirty_file_count'] = len(omitted)
+            summary['already_in_parent_file_count'] = ws_info['already_in_parent_file_count']
+            summary['parent_differs_from_workspace_base_count'] = ws_info['parent_differs_from_workspace_base_count']
+            if omitted:
+                sample = ', '.join(f"{item['path']} ({item['kind']})" for item in omitted[:8])
+                if len(omitted) > 8:
+                    sample += f', +{len(omitted) - 8} more'
+                warnings.append(
+                    f"{len(omitted)} dirty file(s) in /scratch/work vs selected parent {parent_engine.digest[:12]} "
+                    f"were omitted from this submission ({sample}). Intentional splits remain allowed; "
+                    'inspect with workspace_status or candidate_submit dry_run:true, include them in paths/deleted, or set parent explicitly.'
+                )
+        if warnings:
+            summary['warning'] = ' '.join(warnings)
+            if len(warnings) > 1:
+                summary['warnings'] = warnings
         return summary
 
     def _parent_comparison_summary(self, engine_id, candidate_scene_ratios, candidate_weighted_score):
@@ -1501,7 +1606,7 @@ class Run:
                     return 200, cached
                 return 409, dict(status='worker_busy', job=active,
                                  error='uncached artifact reads share the Worker channel; retry after the active job settles')
-            if busy and op != 'candidate_submit' and op not in HISTORY_OPS:
+            if busy and op not in {'candidate_submit', 'workspace_status'} and op not in HISTORY_OPS:
                 return 409, dict(status='worker_busy', job=active)
             if op == 'submit_job' and self.scoring:
                 need(set(args) == {'operation','arguments'} and type(args['operation']) is str and args['operation'] in
@@ -1800,15 +1905,36 @@ class Run:
             if op == 'develop_measure' and self.paired_timing:
                 return 200, self.measure_pair(candidate)
             return 200, self.develop(op, candidate)
-        if op == 'candidate_submit':
+        if op == 'workspace_status':
+            need(type(args) is dict and set(args) <= {'parent', 'work_changes'},
+                 'workspace_status accepts optional parent and work_changes')
             base = args.get('parent', parent)
-            changes = {k:v for k,v in args.items() if k != 'parent'}
+            need(type(base) is str and base in self.engines, 'unknown parent Engine digest')
+            ws_info = self._inspect_workspace_vs_parent(parent, self.engines[base], args.get('work_changes'))
+            ws_info.pop('omitted', None)
+            return 200, ws_info
+        if op == 'candidate_submit':
+            dry_run = args.get('dry_run', False)
+            need(type(dry_run) is bool, 'candidate_submit dry_run must be a boolean')
+            work_changes = args.get('work_changes')
+            base = args.get('parent', parent)
+            changes = {k: v for k, v in args.items() if k not in {'parent', 'dry_run', 'work_changes'}}
             parent_engine = self.engines[base]
             candidate = self.contract.from_parent(parent_engine, changes)
             if self.assets is not None and (candidate.assets or candidate.python_deps):
                 from .v3_level3_assets import validate_candidate_bindings
                 validate_candidate_bindings(self.assets.root, candidate)
-            diff_summary = self._inspect_candidate_vs_parent(candidate, parent_engine)
+            diff_summary = self._inspect_candidate_vs_parent(
+                candidate, parent_engine, workspace_base_id=parent, work_changes=work_changes,
+            )
+            if dry_run:
+                return 200, dict(
+                    dry_run=True,
+                    would_register_engine=candidate.digest,
+                    already_registered=(candidate.digest in self.engines),
+                    parent=base,
+                    **diff_summary,
+                )
             cid = self.add_engine(candidate, base, diff_summary=diff_summary)
             self.latest_submitted_engine = cid
             return 200, dict(engine=cid, parent=base, **diff_summary)
@@ -1933,7 +2059,11 @@ class Run:
                             cmake_editable=True,
                             error_diagnostics='failed develop_build returns error_summary and error_artifact (read full sanitized log via artifact_query view="read")',
                         ),
-                        local_helpers=['python_syntax_check {engine} | {files}'],
+                        local_helpers=[
+                            'python_syntax_check {engine} | {files}',
+                            'workspace_status {parent?} (reports dirty /scratch/work files vs selected parent and workspace_base)',
+                            'candidate_submit {..., dry_run:true} (previews changed_files_vs_parent & omitted_dirty_files without registering)',
+                        ],
                         background_jobs=dict(
                             submit='submit_job {operation, arguments}',
                             wait='job_wait {job, timeout_seconds?} (event-driven terminal completion wait; prefer over sleep polling)',

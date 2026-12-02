@@ -439,7 +439,10 @@ class EventDrivenJobWaitAndDocsTests(unittest.TestCase):
 
         rpc_mjs = (Path(__file__).resolve().parents[1] / 'evolveengine/v3_level3_rpc.mjs').read_text(encoding='utf-8')
         self.assertIn("'job_wait'", rpc_mjs)
+        self.assertIn("'workspace_status'", rpc_mjs)
         self.assertIn('job_wait: {job, timeout_seconds?}', rpc_mjs)
+        self.assertIn('dry_run?:boolean', rpc_mjs)
+        self.assertIn('omitted_dirty_files', rpc_mjs)
         self.assertNotIn('any v3.1 offline rescore', rpc_mjs)
         self.assertIn('changed_files_vs_parent', rpc_mjs)
 
@@ -453,6 +456,8 @@ class EventDrivenJobWaitAndDocsTests(unittest.TestCase):
         }
         sys_cert = launch_live.system_for({**base_cfg, 'registered_confirmation_policy': conf_policy.resolve_confirmation_policy(conf_policy.CERTIFIED_OVERLAY_FINAL_SAMPLING_V1)})
         self.assertIn('job_wait', sys_cert)
+        self.assertIn('workspace_status', sys_cert)
+        self.assertIn('dry_run:true', sys_cert)
         self.assertIn('ee_runtime.json', sys_cert)
         self.assertIn('final nomination', sys_cert)
         sys_legacy = launch_live.system_for({**base_cfg, 'registered_confirmation_policy': conf_policy.resolve_confirmation_policy(conf_policy.LEGACY_CONFIRMATION_POLICY)})
@@ -484,6 +489,9 @@ class EventDrivenJobWaitAndDocsTests(unittest.TestCase):
             self.assertIn('ee_runtime.json', env_facts['evaluation_tiers']['tier3_confirmation'])
             self.assertIn('vs_parent', env_facts['evaluation_tiers']['tier2_exploration'])
             self.assertIn('final_nomination', env_facts['evaluation_tiers']['tier3_confirmation'])
+            helpers_text = ' '.join(env_facts['local_helpers'])
+            self.assertIn('workspace_status', helpers_text)
+            self.assertIn('dry_run:true', helpers_text)
 
     def test_finish_exploration_marks_worker_active_for_tool_watchdog(self):
         with TemporaryDirectory() as td:
@@ -858,6 +866,393 @@ class CrossWorkerCertifiedBuildRestoreTests(unittest.TestCase):
             self.assertIsNone(tw.restore_build(eng, archived_ev, 5400000))
             self.assertEqual(tw.last_restore_reason, 'prior_build_not_found')
             self.assertFalse((op_dir / '00002-reserved.json').exists())
+
+
+class WorkspaceStatusDryRunAndOmittedDirtyFilesTests(unittest.TestCase):
+    def test_dry_run_and_parent_relative_omitted_dirty_files_across_all_cases(self):
+        from evolveengine.journal import Journal
+
+        with TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            contract = SourceContract({
+                'python/sglang/ops/caller.py': b'def call():\n    return 1\n',
+                'python/sglang/ops/other.py': b'X = 1\n',
+                'python/sglang/ops/old.py': b'LEGACY = True\n',
+            })
+            e0 = contract.from_args({'files': {}})
+            w = FakeWorker(contract, env_sha=ENV_A)
+            frozen_refs = _frozen_e0_refs(e0.digest)
+            out = {}
+            run_dir = root / 'run-ws'
+
+            c1_kernel = 'template<typename T> void k(){}\n'
+            c1_caller = 'def call():\n    return 2\n'
+            c2_other = 'X = 2\n'
+            c2_new = 'EXTRA = 1\n'
+
+            def script(gateway, _eng):
+                # 1. workspace_status starts clean
+                code, st0 = gateway.dispatch('workspace_status', {})
+                assert code == 200
+                out['st0'] = st0
+
+                # 2. Submit C1 = {added k.cuh, modified caller.py, deleted old.py} against E0
+                c1_changes = {
+                    'changed': {
+                        'python/sglang/jit/k.cuh': digest(c1_kernel.encode()),
+                        'python/sglang/ops/caller.py': digest(c1_caller.encode()),
+                    },
+                    'deleted': ['python/sglang/ops/old.py'],
+                }
+                # 2a. dry_run=True MUST NOT register engine or mutate journal
+                code, dry1 = gateway.dispatch('candidate_submit', {
+                    'parent': e0.digest,
+                    'dry_run': True,
+                    'work_changes': c1_changes,
+                    'files': {'python/sglang/ops/caller.py': c1_caller},
+                })
+                assert code == 200
+                out['dry1'] = dry1
+
+                code, f_after_dry = gateway.dispatch('facts', {})
+                assert code == 200
+                out['facts_after_dry'] = f_after_dry
+                # Attempting develop_build on unsubmitted dry_run digest must be refused
+                code_unreg, _ = gateway.dispatch('develop_build', {'engine': dry1['would_register_engine']})
+                out['build_dry_code'] = code_unreg
+
+                # 2b. Real C1 submission (including added + modified + deleted) -> zero omitted files
+                code, sub_c1 = gateway.dispatch('candidate_submit', {
+                    'parent': e0.digest,
+                    'work_changes': c1_changes,
+                    'files': {
+                        'python/sglang/jit/k.cuh': c1_kernel,
+                        'python/sglang/ops/caller.py': c1_caller,
+                    },
+                    'deleted': ['python/sglang/ops/old.py'],
+                })
+                assert code == 200
+                out['sub_c1'] = sub_c1
+                c1_id = sub_c1['engine']
+
+                # 3. Now /scratch/work ALSO modifies other.py and adds new.py on top of C1 changes.
+                c1_plus_work = {
+                    'changed': {
+                        **c1_changes['changed'],
+                        'python/sglang/ops/other.py': digest(c2_other.encode()),
+                        'python/sglang/ops/new.py': digest(c2_new.encode()),
+                    },
+                    'deleted': ['python/sglang/ops/old.py'],
+                }
+                # 3a. workspace_status relative to selected parent C1:
+                # C1's edits (k.cuh, caller.py, deleted old.py) MUST NOT be false-positived as dirty!
+                code, ws_c1 = gateway.dispatch('workspace_status', {'parent': c1_id, 'work_changes': c1_plus_work})
+                assert code == 200
+                out['ws_c1'] = ws_c1
+
+                # 3b. workspace_status relative to sibling/E0 parent MUST report all 5 dirty files vs E0!
+                code, ws_e0 = gateway.dispatch('workspace_status', {'parent': e0.digest, 'work_changes': c1_plus_work})
+                assert code == 200
+                out['ws_e0'] = ws_e0
+
+                # 3c. Submit C2 with parent=C1, files={'other.py': c2_other} (omitting new.py only, NOT C1's files!)
+                code, sub_c2 = gateway.dispatch('candidate_submit', {
+                    'parent': c1_id,
+                    'work_changes': c1_plus_work,
+                    'files': {'python/sglang/ops/other.py': c2_other},
+                })
+                assert code == 200
+                out['sub_c2'] = sub_c2
+
+                # 3d. Intentional sibling split: submit C_sib with parent=E0, files={'other.py': c2_other}
+                # Must succeed (status=200), NOT auto-merge C1 files, and flag C1+new.py as omitted vs E0!
+                code, sub_sib = gateway.dispatch('candidate_submit', {
+                    'parent': e0.digest,
+                    'work_changes': c1_plus_work,
+                    'files': {'python/sglang/ops/other.py': c2_other},
+                })
+                assert code == 200
+                out['sub_sib'] = sub_sib
+
+                # 3e. Omitted deletion check: submit C_keep_old with parent=E0, work deleted old.py without deleted=[]
+                code, dry_del = gateway.dispatch('candidate_submit', {
+                    'parent': e0.digest,
+                    'dry_run': True,
+                    'work_changes': {'changed': {}, 'deleted': ['python/sglang/ops/old.py']},
+                    'files': {'python/sglang/ops/other.py': c2_other},
+                })
+                assert code == 200
+                out['dry_del'] = dry_del
+
+                # 4. Deliberate revert on disk back to C1: revert other.py back to X=1 and delete new.py
+                reverted_work = dict(c1_changes)
+                code, ws_rev = gateway.dispatch('workspace_status', {'parent': c1_id, 'work_changes': reverted_work})
+                assert code == 200
+                out['ws_rev'] = ws_rev
+
+                # 5. Explicitly reverting caller.py relative to parent=C1 back to E0's caller.py
+                reverted_caller = 'def call():\n    return 1\n'
+                code, sub_rev_caller = gateway.dispatch('candidate_submit', {
+                    'parent': c1_id,
+                    'work_changes': {
+                        'changed': {
+                            'python/sglang/jit/k.cuh': digest(c1_kernel.encode()),
+                            # caller.py matches E0 (workspace_base), so not in work_changes['changed']
+                        },
+                        'deleted': ['python/sglang/ops/old.py'],
+                    },
+                    'files': {'python/sglang/ops/caller.py': reverted_caller},
+                })
+                assert code == 200
+                out['sub_rev_caller'] = sub_rev_caller
+
+                # 6. Verify workspace_status remains responsive while a background job is running
+                code_b, _ = gateway.dispatch('develop_build', {'engine': c1_id})
+                assert code_b == 200
+                gate_hold = Event()
+                orig_call = w.__call__
+                def slow_q(op, eng, bld, cap, **kw):
+                    if op == 'develop_quality':
+                        gate_hold.wait(timeout=5)
+                    return orig_call(op, eng, bld, cap, **kw)
+                w.__call__ = slow_q
+                code_j, job = gateway.dispatch('submit_job', {'operation': 'develop_quality', 'arguments': {'engine': c1_id}})
+                assert code_j == 202
+                code_busy, ws_busy = gateway.dispatch('workspace_status', {'parent': c1_id, 'work_changes': c1_plus_work})
+                out['ws_busy'] = (code_busy, ws_busy)
+                gate_hold.set()
+                code_w, waited = gateway.dispatch('job_wait', {'job': job['job'], 'timeout_seconds': 5})
+                assert code_w == 200 and waited['status'] == 'settled'
+                w.__call__ = orig_call
+
+                (run_dir / 'run' / 'pause-after-segment').write_text('pause\n', encoding='utf-8')
+
+            _run_scripted_explore(
+                run_dir, contract, w,
+                scoring=_policy(business.WORKBUDDY_V3_2_VERSION),
+                confirmation_policy=conf_policy.CERTIFIED_OVERLAY_FINAL_SAMPLING_V1,
+                frozen_refs=frozen_refs,
+                script_fn=script,
+            )
+
+            self.assertTrue(out['st0']['clean_vs_parent'])
+            self.assertEqual(out['st0']['dirty_file_count_vs_parent'], 0)
+
+            # dry_run assertions: accurate preview + ZERO side effects
+            self.assertTrue(out['dry1']['dry_run'])
+            self.assertFalse(out['dry1']['already_registered'])
+            self.assertEqual(out['dry1']['changed_files_vs_parent'], ['python/sglang/ops/caller.py'])
+            self.assertEqual(
+                out['dry1']['omitted_dirty_files'],
+                [
+                    {'path': 'python/sglang/jit/k.cuh', 'kind': 'added'},
+                    {'path': 'python/sglang/ops/old.py', 'kind': 'deleted'},
+                ],
+            )
+            self.assertIn('omitted from this submission', out['dry1']['warning'])
+            self.assertNotEqual(out['build_dry_code'], 200)
+            self.assertEqual([c['engine'] for c in out['facts_after_dry']['registered_candidates']], [e0.digest])
+
+            with Journal(run_dir / 'run' / 'trajectory.sqlite3') as j:
+                # dry1's engine ID must NEVER exist in journal level3_engine objects or engine_registered events!
+                reg_events = [ev for ev in j.events('dispatch/') if ev.get('operation') == 'engine_registered']
+                self.assertFalse(any(ev.get('engine') == out['dry1']['would_register_engine'] for ev in reg_events))
+
+            # Complete C1 submission had 0 omitted dirty files
+            self.assertEqual(out['sub_c1']['omitted_dirty_files'], [])
+            self.assertNotIn('warning', out['sub_c1'])
+
+            # Relative to parent=C1: C1's 3 edits are already_in_parent (not dirty!); only new.py + other.py are dirty
+            self.assertFalse(out['ws_c1']['clean_vs_parent'])
+            self.assertEqual(out['ws_c1']['already_in_parent_file_count'], 3)
+            self.assertEqual(
+                out['ws_c1']['dirty_files_vs_parent'],
+                [
+                    {'path': 'python/sglang/ops/new.py', 'kind': 'added'},
+                    {'path': 'python/sglang/ops/other.py', 'kind': 'modified'},
+                ],
+            )
+            # Relative to E0: all 5 edits are dirty vs parent=E0
+            self.assertEqual(out['ws_e0']['dirty_file_count_vs_parent'], 5)
+
+            # C2 submitted other.py on parent=C1 -> ONLY new.py is omitted (not C1's 3 edits!)
+            self.assertEqual(out['sub_c2']['already_in_parent_file_count'], 3)
+            self.assertEqual(out['sub_c2']['omitted_dirty_files'], [{'path': 'python/sglang/ops/new.py', 'kind': 'added'}])
+
+            # Sibling split on parent=E0 is NOT blocked, did NOT auto-merge C1 edits, and flagged all omitted vs E0
+            self.assertEqual(out['sub_sib']['parent'], e0.digest)
+            self.assertEqual(out['sub_sib']['changed_files_vs_parent'], ['python/sglang/ops/other.py'])
+            self.assertEqual(
+                [x['path'] for x in out['sub_sib']['omitted_dirty_files']],
+                ['python/sglang/jit/k.cuh', 'python/sglang/ops/caller.py', 'python/sglang/ops/new.py', 'python/sglang/ops/old.py'],
+            )
+            c_sib_files = contract.effective(contract.from_args(
+                {'files': {'python/sglang/ops/other.py': c2_other}}
+            ))
+            self.assertIn('python/sglang/ops/old.py', c_sib_files)
+            self.assertNotIn('python/sglang/jit/k.cuh', c_sib_files)
+
+            # Omitted deletion caught cleanly
+            self.assertEqual(out['dry_del']['omitted_dirty_files'], [{'path': 'python/sglang/ops/old.py', 'kind': 'deleted'}])
+
+            # Deliberate revert back to C1 leaves workspace clean vs C1
+            self.assertTrue(out['ws_rev']['clean_vs_parent'])
+            self.assertEqual(out['ws_rev']['dirty_file_count_vs_parent'], 0)
+            self.assertEqual(out['ws_rev']['already_in_parent_file_count'], 3)
+
+            # Explicit revert of caller.py relative to C1 shows in changed_files_vs_parent and parent_differs matches C1
+            self.assertEqual(out['sub_rev_caller']['changed_files_vs_parent'], ['python/sglang/ops/caller.py'])
+            self.assertEqual(out['sub_rev_caller']['omitted_dirty_files'], [])
+            self.assertEqual(out['sub_rev_caller']['parent_differs_from_workspace_base_count'], 1)
+
+            # workspace_status stayed responsive during running background job
+            self.assertEqual(out['ws_busy'][0], 200)
+            self.assertEqual(out['ws_busy'][1]['dirty_file_count_vs_parent'], 2)
+
+    def test_workspace_base_is_parent_candidate_detects_revert_and_already_in_parent(self):
+        # Segment resumed where workspace_base IS C1 (e.g. saved draft or seed checkpoint C1)
+        with TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            contract = SourceContract({
+                'python/sglang/ops/caller.py': b'def call():\n    return 1\n',
+                'python/sglang/ops/old.py': b'LEGACY = True\n',
+            })
+            e0 = contract.from_args({'files': {}})
+            c1 = contract.from_args({
+                'files': {
+                    'python/sglang/ops/caller.py': 'def call():\n    return 2\n',
+                    'python/sglang/jit/k.cuh': 'void k(){}\n',
+                },
+                'deleted': ['python/sglang/ops/old.py'],
+            })
+            w = FakeWorker(contract, env_sha=ENV_A, measure_profiles={
+                c1.digest: ({'W1': 1.1, 'W2': 1.1, 'W3': 1.1, 'W4_hot': 1.1, 'W4_cold': 1.1, 'W5': 1.1}, {'g64k_ttft': 1.1}),
+            })
+            frozen_refs = _frozen_e0_refs(e0.digest)
+            out = {}
+            run_dir = root / 'run-ws-c1'
+
+            def script(gateway, _eng):
+                if 'c1_ready' not in out:
+                    gateway.dispatch('candidate_submit', {
+                        'parent': e0.digest,
+                        'files': {
+                            'python/sglang/ops/caller.py': 'def call():\n    return 2\n',
+                            'python/sglang/jit/k.cuh': 'void k(){}\n',
+                        },
+                        'deleted': ['python/sglang/ops/old.py'],
+                    })
+                    gateway.dispatch('develop_build', {'engine': c1.digest})
+                    gateway.dispatch('develop_quality', {'engine': c1.digest})
+                    code, cp = gateway.dispatch('save_checkpoint', {'engine': c1.digest})
+                    assert code == 200
+                    out['c1_ready'] = cp['checkpoint']
+                    gateway.dispatch('continue_session', {'checkpoint': cp['checkpoint']})
+                    return
+                # In Segment 2, workspace_base IS c1!
+                # Simulate reverting caller.py back to E0, deleting jit/k.cuh, and restoring old.py on /scratch/work
+                rev_changes = {
+                    'changed': {
+                        'python/sglang/ops/caller.py': digest(b'def call():\n    return 1\n'),
+                        'python/sglang/ops/old.py': digest(b'LEGACY = True\n'),
+                    },
+                    'deleted': ['python/sglang/jit/k.cuh'],
+                }
+                code, ws = gateway.dispatch('workspace_status', {'work_changes': rev_changes})
+                assert code == 200
+                out['ws'] = ws
+                # Submitting against parent=e0 -> ALL 3 match E0 already, so clean vs E0!
+                code, dry_e0 = gateway.dispatch('candidate_submit', {
+                    'parent': e0.digest,
+                    'dry_run': True,
+                    'work_changes': rev_changes,
+                    'files': {},
+                })
+                assert code == 200
+                out['dry_e0'] = dry_e0
+                # Submitting against parent=c1 with only caller.py -> omitted deleted k.cuh & recreated old.py!
+                code, dry_c1 = gateway.dispatch('candidate_submit', {
+                    'parent': c1.digest,
+                    'dry_run': True,
+                    'work_changes': rev_changes,
+                    'files': {'python/sglang/ops/caller.py': 'def call():\n    return 1\n'},
+                })
+                assert code == 200
+                out['dry_c1'] = dry_c1
+                (run_dir / 'run' / 'pause-after-segment').write_text('pause\n', encoding='utf-8')
+
+            _run_scripted_explore(
+                run_dir, contract, w,
+                scoring=_policy(business.WORKBUDDY_V3_2_VERSION),
+                confirmation_policy=conf_policy.CERTIFIED_OVERLAY_FINAL_SAMPLING_V1,
+                frozen_refs=frozen_refs,
+                script_fn=script,
+            )
+            self.assertEqual(out['ws']['workspace_base'], c1.digest)
+            self.assertEqual(
+                out['ws']['dirty_files_vs_parent'],
+                [
+                    {'path': 'python/sglang/jit/k.cuh', 'kind': 'deleted'},
+                    {'path': 'python/sglang/ops/caller.py', 'kind': 'modified'},
+                    {'path': 'python/sglang/ops/old.py', 'kind': 'added'},
+                ],
+            )
+            # Reverted /scratch/work matches E0 -> 0 dirty/omitted vs parent=E0!
+            self.assertEqual(out['dry_e0']['already_in_parent_file_count'], 3)
+            self.assertEqual(out['dry_e0']['omitted_dirty_files'], [])
+            # Against parent=C1, k.cuh deletion & old.py restoration were omitted!
+            self.assertEqual(
+                out['dry_c1']['omitted_dirty_files'],
+                [
+                    {'path': 'python/sglang/jit/k.cuh', 'kind': 'deleted'},
+                    {'path': 'python/sglang/ops/old.py', 'kind': 'added'},
+                ],
+            )
+
+    def test_guest_rpc_mjs_collect_work_changes_with_real_node(self):
+        import shutil
+        import subprocess
+        if shutil.which('node') is None:
+            self.skipTest('node not available')
+        rpc_path = (Path(__file__).resolve().parents[1] / 'evolveengine/v3_level3_rpc.mjs').resolve()
+        with TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            base_dir = root / 'base'
+            work_dir = root / 'work'
+            for rel, raw in {
+                'python/sglang/ops/a.py': b'X = 1\n',
+                'python/sglang/ops/unchanged.py': b'U = 1\n',
+                'python/sglang/ops/deleted.py': b'DEL = 1\n',
+            }.items():
+                for d in (base_dir, work_dir):
+                    p = d / rel
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_bytes(raw)
+            # Mutate work_dir: modify a.py, add new.cuh, delete deleted.py, add __pycache__/x.pyc (must be ignored)
+            (work_dir / 'python/sglang/ops/a.py').write_bytes(b'X = 2\n')
+            (work_dir / 'python/sglang/jit/new.cuh').parent.mkdir(parents=True, exist_ok=True)
+            (work_dir / 'python/sglang/jit/new.cuh').write_bytes(b'void k(){}\n')
+            (work_dir / 'python/sglang/ops/deleted.py').unlink()
+            (work_dir / 'python/sglang/ops/__pycache__/a.cpython-312.pyc').parent.mkdir(parents=True, exist_ok=True)
+            (work_dir / 'python/sglang/ops/__pycache__/a.cpython-312.pyc').write_bytes(b'\x00pyc')
+
+            js = (
+                f"import {{collectWorkChanges}} from {json.dumps(rpc_path.as_uri())};"
+                f"const res = await collectWorkChanges({json.dumps(str(base_dir))}, {json.dumps(str(work_dir))});"
+                "console.log(JSON.stringify(res));"
+            )
+            proc = subprocess.run(['node', '--input-type=module', '-e', js], capture_output=True, text=True, check=True)
+            wc = json.loads(proc.stdout)
+            self.assertEqual(
+                wc,
+                {
+                    'changed': {
+                        'python/sglang/jit/new.cuh': digest(b'void k(){}\n'),
+                        'python/sglang/ops/a.py': digest(b'X = 2\n'),
+                    },
+                    'deleted': ['python/sglang/ops/deleted.py'],
+                },
+            )
 
 
 if __name__ == '__main__':

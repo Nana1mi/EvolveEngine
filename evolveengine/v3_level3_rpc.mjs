@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
-const routes=['candidate_submit','develop_build','develop_quality','develop_screen','develop_measure','develop_stress','confirm_performance','confirm_cold_build','develop_profile','diagnostic_submit',
+const routes=['workspace_status','candidate_submit','develop_build','develop_quality','develop_screen','develop_measure','develop_stress','confirm_performance','confirm_cold_build','develop_profile','diagnostic_submit',
   'harness_submit','harness_activate','harness_status','harness_asset_save','harness_asset_restore','harness_asset_read',
   'history_list','history_search','history_read','engine_diff','history_artifact_read',
   'research_search','research_fetch','research_paper','research_repo','research_read','research_reuse',
@@ -36,6 +36,54 @@ async function sources(root, paths, maxFiles, maxBytes){
     out[file]=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(data);
   }
   return out;
+}
+async function walkTree(root){
+  const out=new Map();
+  async function visit(dir,prefix){
+    let entries;
+    try{entries=await fs.readdir(dir,{withFileTypes:true});}catch(e){if(e.code==='ENOENT')return;throw e;}
+    for(const ent of entries){
+      if(ent.name==='__pycache__')continue;
+      const rel=prefix?`${prefix}/${ent.name}`:ent.name;
+      const full=`${dir}/${ent.name}`;
+      if(ent.isDirectory()){await visit(full,rel);}
+      else if(ent.isFile()){
+        if(ent.name.endsWith('.pyc')||ent.name.endsWith('.pyo'))continue;
+        const st=await fs.stat(full);
+        out.set(rel,{full,size:st.size});
+      }
+    }
+  }
+  await visit(root,'');
+  return out;
+}
+export async function collectWorkChanges(baseRoot='/input/engine',workRoot='/scratch/work'){
+  try{
+    const st=await fs.stat(baseRoot);
+    if(!st.isDirectory())return undefined;
+  }catch(_e){return undefined;}
+  const [baseMap,workMap]=await Promise.all([walkTree(baseRoot),walkTree(workRoot)]);
+  const deleted=[];
+  for(const rel of baseMap.keys()){if(!workMap.has(rel))deleted.push(rel);}
+  deleted.sort();
+  const changed=Object.create(null);
+  const workList=Array.from(workMap.entries());
+  const BATCH=32;
+  for(let i=0;i<workList.length;i+=BATCH){
+    await Promise.all(workList.slice(i,i+BATCH).map(async([rel,wMeta])=>{
+      const bMeta=baseMap.get(rel);
+      if(!bMeta||wMeta.size!==bMeta.size){
+        const wBuf=await fs.readFile(wMeta.full);
+        changed[rel]=crypto.createHash('sha256').update(wBuf).digest('hex');
+        return;
+      }
+      const [wBuf,bBuf]=await Promise.all([fs.readFile(wMeta.full),fs.readFile(bMeta.full)]);
+      if(Buffer.compare(wBuf,bBuf)!==0){
+        changed[rel]=crypto.createHash('sha256').update(wBuf).digest('hex');
+      }
+    }));
+  }
+  return {changed,deleted};
 }
 async function submit(op,body){
   const wire=Buffer.from(JSON.stringify(body));
@@ -156,13 +204,18 @@ async function unpackRepoAsset(slug,identity){
 }
 export default function(pi){
   pi.registerTool({name:'ee_rpc',label:'Level 3 experiment operations',
-    description:'candidate_submit: {paths:[changed files relative to /scratch/work], deleted?:[paths], parent?:engine digest, build_args?:{build_type?,jobs?}, assets?:{alias:hf_bundle_sha256}, python_deps?:[wheel_sha256]}. Omit parent to use workspace_base (does NOT auto-include sibling candidates); candidate_submit diffs against parent and returns changed_files_vs_parent plus a warning if identical or if only new unreferenced files were added without modifying existing callers/config. python_syntax_check: {paths:[relative work paths]} or {engine} or {files:{path:src}} (zero-GPU Python syntax check). Development: {engine:candidate digest} (develop_build -> develop_quality -> optional develop_screen ~5m non-scoring fast screen -> develop_measure provisional B+ vs frozen E0 + vs_parent -> confirm_performance under active confirmation_policy: source/native/Python changes trigger independent_cold build + develop_quality, while pure runtime-config overlays over a live/restored certified independent_cold ancestor reuse the certified binary without cold rebuild, followed by paired confirmation vs frozen E0 + replay verification). develop_profile: {engine, scenes?:[names], windows?:int, warm_waves?:0..4, synthetic?:{shared_prefix?:bool,prefix_tokens?:int,seed?:int}, inputs?:object} (non-scoring Nsight capture + wave_summary). diagnostic_submit: {engine, path:one UTF-8 Python script under /scratch/harness/diagnostics}; runs non-scoring within registered lease with no network and read-only Engine/asset mounts. harness_submit: {paths:[relative UTF-8 files under /scratch/harness inside prompts/, skills/, extensions/, workflows/, memory/, or deps/ (<=128 files, <=160KiB/file, <=1MiB total; diagnostics/ is not a Harness dir)], load:{prompts:[.md|.txt], skills:[.md with YAML frontmatter name & description], extensions:[.mjs|.js|.ts], workflows:[files], memory:[.md|.txt]}} (all 5 load keys required, use [] if empty; omit deps/ from load; prompts+memory auto-append to next segment system prompt; skills appear in <available_skills>; extensions load via -e; workflows .md register as prompt templates; all files copy into /scratch/harness on the next segment; returns version SHA-256 without activating). harness_activate: {version:sha256, expected:current active sha256} (required after harness_submit; takes effect on the next segment after save_checkpoint + continue_session). harness_status: {} (returns active Harness SHA-256 and submitted versions). Historical Archive (read-only, immutable, cross-segment & cross-run, paginated on demand, usable even while a background job runs; preserves recorded_protocol_version separately from offline rescores under active scoring policies): history_list: {kind?:runs|jobs|engines|segments|artifacts|notes|events, run_id?, segment?, engine?, operation?, status?, offset?, limit?}; history_search: {query, scope?:all|trace|notes|jobs|engines|artifacts, run_id?, segment?, engine?, offset?, limit?}; history_read: {kind:job|trace_entry|trace_segment|note|event, id, run_id?, offset?, limit?}; engine_diff: {engine:digest_or_8plus_prefix, base?:digest_or_e0, path?, offset?, limit?} (returns unified diff + ee_runtime.json + build_args); history_artifact_read: {identity, kind?, run_id?, offset?, limit?} (diagnostic stdout/scripts, profile wave_summary, archived Nsight kernel tables, build errors, saved Harness files). facts returns current refs, registered_candidates, harness_versions, history_archive summary, environment_facts, policy, and research guide. artifact_query: {view:list|read|kernels, identity?, offset?, limit?} (live current-Worker diagnostic output, Nsight traces, and failed build error_artifact logs). submit_job: {operation,arguments}; job_status: {job}; job_wait: {job, timeout_seconds?} (event-driven blocking wait until the background job reaches terminal settled/failed state or timeout expires, while non-worker RPCs remain responsive; prefer over bash sleep polling); job_cancel: {job}. harness_asset_read: {identity, offset?, limit?}. research_search: {query, count?, cached?, offset?}; research_fetch: {url} (returns page 1 directly); research_paper: {arxiv_id, format?:auto|tex|html}; research_repo: {repo:"owner/name", commit:"<40-hex>", subpath?} (stages into /scratch/refs/repos/<slug>); research_read: {identity, offset}; research_reuse: {kind, paths, url?, revision?, license?, identity?}. asset_fetch: {kind:"pypi", name, version} | {kind:"huggingface", repo, revision?, paths?}. save_checkpoint: {engine, wip?:candidate digest}. continue_session: {checkpoint:id}. finish_exploration: {engine:qualified digest}.',
+    description:'workspace_status: {parent?:engine digest} (read-only; usable even while a background job runs; reports dirty files in /scratch/work vs selected parent and vs workspace_base, already-in-parent edits, and parent-vs-workspace differences). candidate_submit: {paths?:[changed files relative to /scratch/work], deleted?:[paths], parent?:engine digest, build_args?:{build_type?,jobs?}, assets?:{alias:hf_bundle_sha256}, python_deps?:[wheel_sha256], dry_run?:boolean}. Omit parent to use workspace_base (does NOT auto-include sibling candidates); candidate_submit diffs strictly against parent and returns changed_files_vs_parent, omitted_dirty_files (dirty /scratch/work files vs parent omitted from submission, non-blocking for intentional splits), and warnings for identical/unreferenced/omitted submissions; set dry_run:true to preview everything without registering a candidate. python_syntax_check: {paths:[relative work paths]} or {engine} or {files:{path:src}} (zero-GPU Python syntax check). Development: {engine:candidate digest} (develop_build -> develop_quality -> optional develop_screen ~5m non-scoring fast screen -> develop_measure provisional B+ vs frozen E0 + vs_parent -> confirm_performance under active confirmation_policy: source/native/Python changes trigger independent_cold build + develop_quality, while pure runtime-config overlays over a live/restored certified independent_cold ancestor reuse the certified binary without cold rebuild, followed by paired confirmation vs frozen E0 + replay verification). develop_profile: {engine, scenes?:[names], windows?:int, warm_waves?:0..4, synthetic?:{shared_prefix?:bool,prefix_tokens?:int,seed?:int}, inputs?:object} (non-scoring Nsight capture + wave_summary). diagnostic_submit: {engine, path:one UTF-8 Python script under /scratch/harness/diagnostics}; runs non-scoring within registered lease with no network and read-only Engine/asset mounts. harness_submit: {paths:[relative UTF-8 files under /scratch/harness inside prompts/, skills/, extensions/, workflows/, memory/, or deps/ (<=128 files, <=160KiB/file, <=1MiB total; diagnostics/ is not a Harness dir)], load:{prompts:[.md|.txt], skills:[.md with YAML frontmatter name & description], extensions:[.mjs|.js|.ts], workflows:[files], memory:[.md|.txt]}} (all 5 load keys required, use [] if empty; omit deps/ from load; prompts+memory auto-append to next segment system prompt; skills appear in <available_skills>; extensions load via -e; workflows .md register as prompt templates; all files copy into /scratch/harness on the next segment; returns version SHA-256 without activating). harness_activate: {version:sha256, expected:current active sha256} (required after harness_submit; takes effect on the next segment after save_checkpoint + continue_session). harness_status: {} (returns active Harness SHA-256 and submitted versions). Historical Archive (read-only, immutable, cross-segment & cross-run, paginated on demand, usable even while a background job runs; preserves recorded_protocol_version separately from offline rescores under active scoring policies): history_list: {kind?:runs|jobs|engines|segments|artifacts|notes|events, run_id?, segment?, engine?, operation?, status?, offset?, limit?}; history_search: {query, scope?:all|trace|notes|jobs|engines|artifacts, run_id?, segment?, engine?, offset?, limit?}; history_read: {kind:job|trace_entry|trace_segment|note|event, id, run_id?, offset?, limit?}; engine_diff: {engine:digest_or_8plus_prefix, base?:digest_or_e0, path?, offset?, limit?} (returns unified diff + ee_runtime.json + build_args); history_artifact_read: {identity, kind?, run_id?, offset?, limit?} (diagnostic stdout/scripts, profile wave_summary, archived Nsight kernel tables, build errors, saved Harness files). facts returns current refs, registered_candidates, harness_versions, history_archive summary, environment_facts, policy, and research guide. artifact_query: {view:list|read|kernels, identity?, offset?, limit?} (live current-Worker diagnostic output, Nsight traces, and failed build error_artifact logs). submit_job: {operation,arguments}; job_status: {job}; job_wait: {job, timeout_seconds?} (event-driven blocking wait until the background job reaches terminal settled/failed state or timeout expires, while non-worker RPCs remain responsive; prefer over bash sleep polling); job_cancel: {job}. harness_asset_read: {identity, offset?, limit?}. research_search: {query, count?, cached?, offset?}; research_fetch: {url} (returns page 1 directly); research_paper: {arxiv_id, format?:auto|tex|html}; research_repo: {repo:"owner/name", commit:"<40-hex>", subpath?} (stages into /scratch/refs/repos/<slug>); research_read: {identity, offset}; research_reuse: {kind, paths, url?, revision?, license?, identity?}. asset_fetch: {kind:"pypi", name, version} | {kind:"huggingface", repo, revision?, paths?}. save_checkpoint: {engine, wip?:candidate digest}. continue_session: {checkpoint:id}. finish_exploration: {engine:qualified digest}.',
     parameters:{type:'object',properties:{operation:{type:'string',enum:routes},arguments:{type:'object'}},required:['operation','arguments']},
     async execute(_id,{operation,arguments:args}){
       let r;
-      if(operation==='candidate_submit'){
-        const {paths, ...meta}=args;
-        r=await submit(operation,{...meta,files:await sources('/scratch/work',paths,2000,CAP/2)});
+      if(operation==='workspace_status'){
+        const work_changes=await collectWorkChanges();
+        const payload={...(args||{}),...(work_changes?{work_changes}:{})};
+        r=Buffer.byteLength(JSON.stringify(payload))>32*1024?await submit(operation,payload):await send(operation,payload);
+      }else if(operation==='candidate_submit'){
+        const {paths=[], ...meta}=args||{};
+        const work_changes=await collectWorkChanges();
+        r=await submit(operation,{...meta,...(work_changes?{work_changes}:{}),files:await sources('/scratch/work',paths,2000,CAP/2)});
       }else if(operation==='harness_submit'){
         r=await submit(operation,{load:args.load,files:await sources('/scratch/harness',args.paths,128,1024*1024)});
       }else if(operation==='diagnostic_submit'){

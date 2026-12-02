@@ -65,7 +65,7 @@ CASES = REPLAY_CASES | {'sampling_three_bin'} | LONG_CTX_CASES
 TOOLS = frozenset('''read write edit bash grep find ls ee_rpc
     develop_build develop_quality develop_screen develop_measure develop_profile develop_diagnostic develop_stress
     diagnostic_submit confirm_performance confirm_cold_build submit_job job_status job_wait job_cancel
-    candidate_submit harness_submit harness_activate harness_status harness_asset_save
+    candidate_submit workspace_status harness_submit harness_activate harness_status harness_asset_save
     harness_asset_put harness_asset_read harness_asset_restore dependency_fetch asset_fetch python_syntax_check
     artifact_query checkpoint_save save_checkpoint continue_session finish_exploration facts
     history_list history_search history_read engine_diff history_artifact_read
