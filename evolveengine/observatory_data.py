@@ -590,6 +590,7 @@ def local_run(root, run_id):
     out['status'] = 'no_terminal_receipt'
     out['source_ref'] = pin(registration.get('approval_sha256'))
     out['scoring'] = scoring_policy_proj(registration.get('business_scoring'))
+    out['confirmation_policy'] = confirmation_policy_proj(registration.get('confirmation_policy'))
     out['has_trace_content'] = _has_live_trace(root)
     limit = mapping(registration.get('limits'))
     out['limits'] = {k: v for k in ('input', 'output', 'per_turn_output', 'turns', 'wall_ms') if (v := num(limit.get(k))) is not None}
@@ -606,6 +607,8 @@ def local_run(root, run_id):
         e = None
         if key == 'business_scoring/policy' and out['scoring'] is None:
             out['scoring'] = scoring_policy_proj(row)
+        elif key == 'confirmation_policy/policy' and out.get('confirmation_policy') is None:
+            out['confirmation_policy'] = confirmation_policy_proj(row)
         elif op == 'engine_registered' and engine:
             iteration = engine_version(out, seen, engine, pin(row.get('parent')))
             e = event(identity, 'engine_registered', engine=engine, parent=pin(row.get('parent')), iteration=iteration)
@@ -709,9 +712,36 @@ def local_run(root, run_id):
         elif op in ('checkpoint_saved', 'checkpoint_imported', 'checkpoint_import_refused'):
             e = event(identity, op, engine=engine, evidence=pin(row.get('checkpoint')), failure=op.endswith('refused'))
         elif op == 'external_protocol_change_notice':
-            e = event(identity, 'external_protocol_change_notice', 'verified', evidence=pin(row.get('notice_sha256')), status='admitted')
+            notice = mapping(row.get('notice'))
+            e = event(identity, 'external_protocol_change_notice', 'verified', evidence=pin(row.get('notice_sha256')),
+                      status='admitted',
+                      from_scoring=notice.get('from_scoring_version') if isinstance(notice.get('from_scoring_version'), str) else None,
+                      to_scoring=notice.get('to_scoring_version') if isinstance(notice.get('to_scoring_version'), str) else None,
+                      to_confirmation_policy=notice.get('to_confirmation_policy') if isinstance(notice.get('to_confirmation_policy'), str) else None)
         elif op == 'external_infrastructure_update':
             e = event(identity, 'external_infrastructure_update', 'verified', evidence=pin(row.get('update_sha256')), status='admitted')
+        elif op == 'inherited_evidence_imported':
+            out['inherited_evidence'] = {
+                'prior_runs': [r for r in (row.get('prior_runs') or []) if isinstance(r, str)][:32],
+                'target_scoring_version': row.get('target_scoring_version') if isinstance(row.get('target_scoring_version'), str) else None,
+                'target_confirmation_policy': row.get('target_confirmation_policy') if isinstance(row.get('target_confirmation_policy'), str) else None,
+                'imported_engines': num(row.get('imported_engines')) or 0,
+                'imported_builds': num(row.get('imported_builds')) or 0,
+                'imported_qualities': num(row.get('imported_qualities')) or 0,
+                'imported_measures': num(row.get('imported_measures')) or 0,
+                'imported_samples': num(row.get('imported_samples')) or 0,
+                'imported_weight_rejections': num(row.get('imported_weight_rejections')) or 0,
+            }
+            e = event(identity, 'inherited_evidence_imported', 'host', status='imported')
+        elif op == 'seed_candidate_inherited':
+            e = event(identity, 'seed_candidate_inherited', 'host', engine=pin(row.get('seed')),
+                      build=pin(row.get('build')), status='imported')
+        elif op == 'build_certified':
+            e = event(identity, 'build_certified', 'verified', engine=engine,
+                      build=pin(row.get('build')), status='confirmed')
+        elif op == 'historical_best_recorded':
+            e = event(identity, 'historical_best_recorded', 'verified', engine=engine,
+                      build=pin(row.get('build')), status='admitted')
         elif op in ('research_search', 'research_fetch', 'research_read', 'research_reuse'):
             e = event(identity, 'research', operation=op, evidence=pin(row.get('response_sha256') or row.get('receipt')),
                       request=pin(row.get('request_sha256')), bytes=num(row.get('response_bytes')), cost_rmb=num(row.get('charge_rmb')))
@@ -980,3 +1010,237 @@ def annotate_elapsed(out, root):
     if (wall := out['resources'].get('wall_ms')) is not None:
         out['resources']['effective_ms'] = adjusted(wall)
     out['notices'].append('Effective time excludes only explicitly recorded pause intervals; unpaused faults remain included.')
+
+
+_CONF_VERSIONS = frozenset(('legacy-independent-cold-v1', 'certified-overlay-final-sampling-v1'))
+_CONF_CERTS = frozenset(('independent_cold_only', 'runtime_reuse_over_certified_cold'))
+_CONF_SAMPLING = frozenset(('historical_and_final', 'final_nomination_only'))
+_CONF_REPLAY = frozenset(('full',))
+
+
+def confirmation_policy_proj(raw):
+    cfg = mapping(raw)
+    ver = allowed(cfg.get('version'), _CONF_VERSIONS)
+    if not ver:
+        return None
+    out = {'version': ver}
+    if (bc := allowed(cfg.get('build_certification'), _CONF_CERTS)):
+        out['build_certification'] = bc
+    if (st := allowed(cfg.get('sampling_trigger'), _CONF_SAMPLING)):
+        out['sampling_trigger'] = st
+    if (rm := allowed(cfg.get('replay_mode'), _CONF_REPLAY)):
+        out['replay_mode'] = rm
+    return out
+
+
+def _short_proto(ver):
+    if not isinstance(ver, str) or not ver:
+        return 'legacy'
+    if ver.startswith('workbuddy-agent-serving-'):
+        return ver.removeprefix('workbuddy-agent-serving-')
+    return ver
+
+
+def _short_conf(ver):
+    if ver == 'certified-overlay-final-sampling-v1':
+        return 'layered-cert-v1'
+    if ver == 'legacy-independent-cold-v1':
+        return 'legacy-cold-v1'
+    return ver or 'legacy-cold-v1'
+
+
+def stitch_runs(snapshots, *, lineage_id='all-lineage', label='ALL RUNS (CONTINUOUS LINEAGE)'):
+    """Build a continuous, deduplicated cross-run snapshot with protocol/policy switch markers.
+
+    Guarantees:
+    - Never double-counts inherited measurements or GPU/token/cost resources across runs.
+    - Deduplicates Engine versions across runs while preserving parent lineage.
+    - Explicitly marks scoring protocol switches (e.g. v3 -> v3.1 -> v3.2) and
+      confirmation/sampling policy switches on all numeric x-axes.
+    """
+    out = empty(lineage_id, label, 'controller')
+    valid = [s for s in snapshots if isinstance(s, dict) and s.get('status') != 'scope_not_supported']
+    if not valid:
+        out['notices'].append('No eligible controller runs to stitch.')
+        return out
+
+    out['is_continuous_lineage'] = True
+    out['lineage_runs'] = [s['id'] for s in valid]
+    out['transitions'] = []
+    out['run_breakdown'] = []
+
+    seen_engines = {}  # engine_id -> global iteration
+    seen_points = set()
+    sum_keys = (
+        'wall_ms', 'effective_ms', 'settled_node_ms', 'node_ms', 'reserved_node_ms',
+        'input_tokens', 'output_tokens', 'reasoning_tokens', 'cache_hit_tokens', 'cache_miss_tokens',
+        'requests', 'unresolved_requests', 'ledger_rmb', 'fee_idle', 'fee_peak', 'model_records',
+    )
+    totals = {k: 0.0 for k in sum_keys}
+    known = {k: False for k in sum_keys}
+    offsets = {k: 0.0 for k in ('wall_ms', 'effective_ms', 'node_ms', 'input_tokens', 'output_tokens', 'ledger_rmb')}
+    prev_snap = None
+    event_seq = 0
+
+    for run_idx, snap in enumerate(valid):
+        rid = snap['id']
+        scoring_ver = (mapping(snap.get('scoring')).get('version')) or None
+        conf_ver = (mapping(snap.get('confirmation_policy')).get('version')) or 'legacy-independent-cold-v1'
+        res = mapping(snap.get('resources'))
+
+        # Emit transition marker between consecutive runs before adding next run's points
+        if prev_snap is not None:
+            prev_rid = prev_snap['id']
+            prev_scoring = (mapping(prev_snap.get('scoring')).get('version')) or None
+            prev_conf = (mapping(prev_snap.get('confirmation_policy')).get('version')) or 'legacy-independent-cold-v1'
+            scoring_changed = prev_scoring != scoring_ver
+            conf_changed = prev_conf != conf_ver
+            parts = []
+            if scoring_changed:
+                parts.append(f'{_short_proto(prev_scoring)} → {_short_proto(scoring_ver)}')
+            if conf_changed:
+                parts.append(f'{_short_conf(prev_conf)} → {_short_conf(conf_ver)}')
+            if not parts:
+                parts.append(f'Resume: {rid}')
+            t_kind = 'protocol_switch' if (scoring_changed or conf_changed) else 'run_handoff'
+            # Place index transition halfway between last point of previous run and first point of next run
+            next_index_x = len(out['points']) + 0.5
+            marker = {
+                'id': f'transition/{run_idx}',
+                'kind': t_kind,
+                'label': ' · '.join(parts),
+                'from_run': prev_rid,
+                'to_run': rid,
+                'from_scoring': prev_scoring,
+                'to_scoring': scoring_ver,
+                'from_confirmation_policy': prev_conf,
+                'to_confirmation_policy': conf_ver,
+                'index': next_index_x,
+                'wall_ms': offsets['wall_ms'],
+                'effective_ms': offsets['effective_ms'] if known['effective_ms'] else None,
+                'node_ms': offsets['node_ms'],
+                'input_tokens': offsets['input_tokens'],
+                'output_tokens': offsets['output_tokens'],
+                'ledger_rmb': offsets['ledger_rmb'],
+            }
+            out['transitions'].append(marker)
+            event_seq += 1
+            out['events'].append(event(
+                f'lineage/transition/{run_idx}', 'protocol_transition', 'verified',
+                status='admitted', sequence=event_seq, wall_ms=offsets['wall_ms'],
+                from_scoring=prev_scoring, to_scoring=scoring_ver,
+                to_confirmation_policy=conf_ver, source_run=rid,
+            ))
+
+        if snap.get('baseline') and out['baseline'] is None:
+            out['baseline'] = snap['baseline']
+
+        new_engines = 0
+        for v in (snap.get('versions') or []):
+            eid = pin(v.get('id'))
+            if not eid:
+                continue
+            parent = pin(v.get('parent'))
+            if eid not in seen_engines:
+                new_engines += 1
+                engine_version(out, seen_engines, eid, parent)
+            else:
+                engine_version(out, seen_engines, eid, parent)
+
+        new_points = 0
+        for pt in (snap.get('points') or []):
+            pid = pt.get('id')
+            if not pid or pid in seen_points:
+                continue
+            seen_points.add(pid)
+            new_points += 1
+            eid = pt['engine']
+            global_iter = engine_version(out, seen_engines, eid)
+            pt_res = dict(mapping(pt.get('resources')))
+            adj_res = dict(pt_res)
+            for rk in ('wall_ms', 'effective_ms', 'node_ms', 'input_tokens', 'output_tokens', 'ledger_rmb'):
+                val = num(pt_res.get(rk))
+                if val is not None:
+                    adj_res[rk] = offsets[rk] + val
+            stitched_pt = dict(
+                pt,
+                index=len(out['points']) + 1,
+                iteration=global_iter,
+                resources=adj_res,
+                source_run=rid,
+                recorded_scoring=scoring_ver,
+                recorded_confirmation_policy=conf_ver,
+            )
+            out['points'].append(stitched_pt)
+            event_seq += 1
+            out['events'].append(event(
+                f'lineage/{rid}/{pid[:12]}', 'comparison', 'verified',
+                engine=eid, evidence=pid, build=pt.get('build'), pair=pt.get('pair'),
+                point_id=pid, point_index=stitched_pt['index'], iteration=global_iter,
+                wall_ms=adj_res.get('wall_ms'), status='observed', sequence=event_seq,
+                source_run=rid,
+            ))
+
+        # Accumulate per-run fresh resource totals (each run only counts its own worker_settled/model rows)
+        run_wall = num(res.get('wall_ms'))
+        if run_wall is None:
+            pt_walls = [num(mapping(p.get('resources')).get('wall_ms')) for p in (snap.get('points') or [])]
+            pt_walls = [w for w in pt_walls if w is not None]
+            run_wall = max(pt_walls) if pt_walls else 0.0
+        run_node = num(res.get('node_ms'))
+        if run_node is None:
+            run_node = num(res.get('settled_node_ms')) or 0.0
+
+        for k in sum_keys:
+            val = num(res.get(k))
+            if val is not None:
+                totals[k] += val
+                known[k] = True
+        offsets['wall_ms'] += run_wall or 0.0
+        offsets['effective_ms'] += (num(res.get('effective_ms')) if num(res.get('effective_ms')) is not None else (run_wall or 0.0))
+        offsets['node_ms'] += run_node or 0.0
+        offsets['input_tokens'] += num(res.get('input_tokens')) or 0.0
+        offsets['output_tokens'] += num(res.get('output_tokens')) or 0.0
+        offsets['ledger_rmb'] += num(res.get('ledger_rmb')) or 0.0
+
+        out['run_breakdown'].append({
+            'id': rid,
+            'status': snap.get('status'),
+            'scoring_version': scoring_ver,
+            'confirmation_policy': conf_ver,
+            'wall_ms': run_wall,
+            'node_ms': run_node,
+            'input_tokens': num(res.get('input_tokens')),
+            'output_tokens': num(res.get('output_tokens')),
+            'requests': num(res.get('requests')),
+            'ledger_rmb': num(res.get('ledger_rmb')),
+            'points_count': new_points,
+            'new_engines_count': new_engines,
+        })
+        prev_snap = snap
+
+    latest = valid[-1]
+    out['status'] = latest.get('status', 'no_terminal_receipt')
+    out['stop_cause'] = latest.get('stop_cause')
+    out['source_ref'] = latest.get('source_ref')
+    out['scoring'] = latest.get('scoring')
+    out['confirmation_policy'] = latest.get('confirmation_policy')
+    out['active_harness'] = latest.get('active_harness')
+    out['loaded_harness'] = latest.get('loaded_harness')
+    out['delivery'] = latest.get('delivery')
+    out['has_trace_content'] = any(s.get('has_trace_content') for s in valid)
+    out['limits'] = dict(mapping(latest.get('limits')))
+    for k in sum_keys:
+        if known[k]:
+            val = totals[k]
+            out['resources'][k] = int(round(val)) if k not in ('ledger_rmb', 'fee_idle', 'fee_peak') else round(val, 6)
+    if offsets['wall_ms'] > 0:
+        out['resources']['wall_ms'] = int(round(offsets['wall_ms']))
+    if offsets['node_ms'] > 0:
+        out['resources']['node_ms'] = int(round(offsets['node_ms']))
+    out['build_summaries'] = compute_build_summaries(out['points'], out['scoring'])
+    out['notices'].append(
+        f'Continuous lineage stitched across {len(valid)} runs ({", ".join(s["id"] for s in valid)}); '
+        'duplicate inherited receipts and resources are excluded.'
+    )
+    return out

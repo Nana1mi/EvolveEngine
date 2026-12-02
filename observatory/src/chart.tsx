@@ -13,7 +13,7 @@ use([BarChart, LineChart, ScatterChart, GridComponent, LegendComponent, TooltipC
 
 export function Curve({ points, selected, metric, axis, scene, onSelect, delivered, infrastructure }: {
   points: Point[]; selected?: string; metric: Metric; axis: Axis; scene: string;
-  onSelect: (id: string) => void; delivered?: string; infrastructure: { x: number; label: string }[];
+  onSelect: (id: string) => void; delivered?: string; infrastructure: { x: number; label: string; tone?: 'protocol' | 'infra' }[];
 }) {
   const container = useRef<HTMLDivElement>(null)
   const selection = useRef(onSelect)
@@ -26,7 +26,7 @@ export function Curve({ points, selected, metric, axis, scene, onSelect, deliver
   const count = data.length
   const boundedInfra = count ? infrastructure.filter(m => m.x >= data[0].x && m.x <= data.at(-1)!.x) : []
   const infraRevision = JSON.stringify(boundedInfra)
-  const revision = JSON.stringify(data.map(({ x, y, p }) => [x, y, p.id, p.iteration, p.index, p.pair, p.provisional, reference(p, metric, scene)]))
+  const revision = JSON.stringify(data.map(({ x, y, p }) => [x, y, p.id, p.iteration, p.index, p.pair, p.provisional, p.source_run, reference(p, metric, scene)]))
 
   useEffect(() => {
     if (!container.current || count === 0) return
@@ -75,7 +75,8 @@ export function Curve({ points, selected, metric, axis, scene, onSelect, deliver
         formatter: (params: { name: string; value: number[] }) => {
           const p = data.find(d => d.p.id === params.name)?.p
           if (!p) return ''
-          return `<b>Engine E${p.iteration}</b> · ${short(p.engine)}<br>${yformat(params.value[1], config.unit)} · ${xformat(params.value[0], axis)}<br>Paired measurement #${p.pair ?? '—'} · Click to inspect diff & trace`
+          const runMeta = p.source_run ? `<br>Run: ${p.source_run}${p.recorded_scoring ? ` · ${p.recorded_scoring.replace('workbuddy-agent-serving-', '')}` : ''}` : ''
+          return `<b>Engine E${p.iteration}</b> · ${short(p.engine)}<br>${yformat(params.value[1], config.unit)} · ${xformat(params.value[0], axis)}${runMeta}<br>Paired measurement #${p.pair ?? '—'} · Click to inspect diff & trace`
         },
       },
       series: [
@@ -92,9 +93,19 @@ export function Curve({ points, selected, metric, axis, scene, onSelect, deliver
         {
           type: 'scatter', name: 'Measured', data: marks, z: 5, emphasis: { scale: 1.28 },
           markLine: {
-            silent: true, symbol: 'none', lineStyle: { color: '#c6a6ff', type: 'dashed' },
-            label: { show: true, position: 'insideEndTop', color: '#dccbff', formatter: '{b}' },
-            data: boundedInfra.map(m => ({ name: m.label, xAxis: m.x })),
+            silent: true, symbol: 'none',
+            data: boundedInfra.map(m => ({
+              name: m.label,
+              xAxis: m.x,
+              lineStyle: { color: m.tone === 'protocol' ? '#f5b864' : '#c6a6ff', type: 'dashed', width: m.tone === 'protocol' ? 1.5 : 1 },
+              label: {
+                show: true, position: 'insideEndTop',
+                color: m.tone === 'protocol' ? '#ffe0a8' : '#dccbff',
+                backgroundColor: m.tone === 'protocol' ? 'rgba(64,44,14,.82)' : 'rgba(34,24,56,.75)',
+                padding: [2, 6], borderRadius: 4, fontSize: 10,
+                formatter: '{b}',
+              },
+            })),
           },
         },
       ],

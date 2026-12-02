@@ -17,7 +17,12 @@ from .v3_level3_holdout import register_review
 from .v3_level3_lifecycle import Checkpoint, Lifecycle, QualifiedEngine, RECOVERABLE
 from .v3_level3_upload import Upload
 from .v3_level3_web_research import SCOPE as WEB_SCOPE, WebResearch
-from . import v3_level3_scoring as business, v3_level3_weight_audit as weights
+from . import (
+    v3_level3_inherit as inherit,
+    v3_level3_policy as conf_policy,
+    v3_level3_scoring as business,
+    v3_level3_weight_audit as weights,
+)
 from .v3_level3_workload import FIRST_LIVE_PAIR
 from .v3_provider import GENERATION_TRUNCATED, SSE_EOF_BEFORE_DONE
 from .v3_runner import Gateway, MAX_REPLY, RpcAudit, exception_details, need
@@ -29,7 +34,7 @@ CORE = OPS - {'develop_profile', 'develop_diagnostic'}
 SCENES = ('W1', 'W2', 'W3', 'W4')
 MODE = 'evolving_train'
 CONFIRM_TERMINAL_STATUSES = frozenset({'eligible','regression','timed_output_mismatch',
-                                      'workload_drift','weight_audit_rejected'})
+                                      'workload_drift','weight_audit_rejected','sampling_different'})
 
 
 @dataclass(frozen=True)
@@ -63,7 +68,7 @@ def compare_dev(reference, candidate, *, replay_floors=None, scoring_version=Non
     wb_v2 = (type(a) is dict and set(a) == set(business.WORKBUDDY_V2_REPLAY_SCENES)
              and type(b) is dict and set(b) == set(business.WORKBUDDY_V2_REPLAY_SCENES))
     wb_v3 = wb_v2 and scoring_version in business.WORKBUDDY_V3_VERSIONS
-    wb_v3_1 = wb_v2 and scoring_version == business.WORKBUDDY_V3_1_VERSION
+    wb_v3_1 = wb_v2 and scoring_version in business.WORKBUDDY_V3_1_PLUS_VERSIONS
     candidate_chunk_p95_ms = None
     w4_cold_observational = None
     w4_cold_e2e_unobservable = False
@@ -271,13 +276,15 @@ class Run:
     def __init__(self, journal, contract, lineage, worker, deadline, *, node_ms, calls, reservations, research=None,
                  require_measurement=False, paired_timing=False, scoring=None, continuous=False, notify=None,
                  weight_audit=None, frozen_e0_references=None, protocol_change_notice=None,
-                 history_roots=None, current_trace_dir=None, current_run_id='current'):
+                 history_roots=None, current_trace_dir=None, current_run_id='current',
+                 confirmation_policy=None):
         need(CORE <= reservations.keys() <= OPS and all(type(v) is int and v > 0 for v in reservations.values()),
              'worker reservations must cover build, quality and measurement')
         self.reference = None
         self.score_policy = business.resolve_policy(scoring) if scoring else None
         need(self.score_policy is None or paired_timing, 'unsupported scoring or unpaired timing')
         self.scoring = self.score_policy['version'] if self.score_policy else None
+        self.confirmation_policy = conf_policy.resolve_confirmation_policy(confirmation_policy)
         need(weight_audit is None or weight_audit in weights.POLICIES and scoring, 'invalid engineering weight audit')
         self.weight_audit = weight_audit
         self.protocol_change_notice = protocol_change_notice
@@ -319,6 +326,10 @@ class Run:
         self.latest_submitted_engine = None
         self.qualified_builds = {}
         self.receipts, self.builds, self.facts, self.drafts = {}, {}, {}, {}
+        self.live_worker_builds = {}
+        self.inherited_receipts = {}
+        self.inherited_weight_rejections = set()
+        self.inherited_evidence_summary = None
         self.jobs, self.events = [], []
         self._record_lock = RLock()
         self.worker_invalid, self.pending = False, None
@@ -353,6 +364,115 @@ class Run:
                                                   closed_jobs=sum(j.get('node_ms') is not None for j in self.jobs)))+b'\n')
             temporary.replace(report)
 
+    def _verify_receipt(self, result):
+        if result is None:
+            return False
+        meta = self.inherited_receipts.get(result.evidence)
+        if meta is not None:
+            return meta.get('sha256') == digest(canonical(asdict(result)))
+        return self.worker.verify(result) is True
+
+    def is_certified_build(self, engine_id, build_result=None):
+        target = build_result if build_result is not None else self.builds.get(engine_id)
+        return conf_policy.evaluate_build_certification(
+            engine_id, target,
+            receipts=self.receipts, engines=self.engines, contract=self.contract,
+            confirmation_policy=self.confirmation_policy,
+        )
+
+    def import_inherited_evidence(self, bundle):
+        """Import host-verified prior run receipts into this Run without double-counting resources."""
+        need(isinstance(bundle, inherit.InheritedEvidenceBundle), 'invalid inherited evidence bundle')
+        e0_id = self.e0.digest if self.e0 is not None else None
+        imported_engines = 0
+        for eid in bundle.engine_order:
+            if eid == e0_id:
+                continue
+            eng_obj = bundle.engines[eid]
+            parents = bundle.parents.get(eid) or [e0_id]
+            for p_id in parents:
+                if eid not in self.engines:
+                    imported_engines += 1
+                self.add_engine(eng_obj, p_id if p_id in self.engines else e0_id)
+
+        imported_builds = imported_qualities = imported_measures = 0
+        for ev, wr in bundle.receipts.items():
+            meta = bundle.receipt_meta[ev]
+            prior = self.receipts.get(ev)
+            need(prior is None or prior == wr, 'conflicting inherited receipt identity')
+            self.receipts[ev] = wr
+            self.inherited_receipts[ev] = dict(meta)
+            with self._record_lock:
+                self.journal.put('level3_worker_result', asdict(wr))
+
+        self.inherited_weight_rejections.update(bundle.weight_rejections)
+        for key, report in bundle.sample_screens.items():
+            existing = self.sample_screens.get(key)
+            if existing is None or (existing.get('decision') != 'different' and report.get('decision') == 'different'):
+                self.sample_screens[key] = dict(report)
+
+        for raw_row in bundle.job_rows:
+            row = dict(raw_row)
+            row['node_ms'] = 0
+            row['reserved_ms'] = 0
+            row['inherited'] = True
+            op = row.get('operation')
+            eng_id = row.get('engine')
+            ev = row.get('evidence')
+            if op == 'develop_build' and row.get('status') == 'built':
+                imported_builds += 1
+                cert = self.is_certified_build(eng_id, self.receipts.get(ev))
+                if cert['certified']:
+                    row['build_certification'] = cert
+                else:
+                    row.pop('build_certification', None)
+            elif op == 'develop_quality' and row.get('status') == 'valid':
+                imported_qualities += 1
+                artifact = QualifiedEngine(eng_id, row['build'], ev)
+                with self._record_lock:
+                    self.lifecycle.record_quality_pass(artifact)
+                self.qualified_builds[eng_id, row['build']] = artifact
+                self.qualified[eng_id] = artifact
+            elif op == 'develop_measure':
+                imported_measures += 1
+                if row.get('performance') is not None and (eng_id, row['build']) in self.qualified_builds:
+                    with self._record_lock:
+                        self.lifecycle.record_measure(self.qualified_builds[eng_id, row['build']], ev)
+                    self.measurements[eng_id, row['build']] = ev
+            self.jobs.append(row)
+
+        for eng_id, pref_build in bundle.preferred_builds.items():
+            self.builds[eng_id] = pref_build
+            if (eng_id, pref_build.evidence) in self.qualified_builds:
+                self.qualified[eng_id] = self.qualified_builds[eng_id, pref_build.evidence]
+
+        # Seed recorded_best and audited_best_scores from inherited eligible builds so
+        # already-proven historical bests are recognized immediately without redundant audits.
+        for eng_id, pref_build in bundle.preferred_builds.items():
+            if (eng_id, pref_build.evidence) not in self.qualified_builds:
+                continue
+            summary = self.business_summary(eng_id)
+            if summary and summary.get('eligible_for_delivery') and summary.get('weighted_score') is not None:
+                self.audited_best_scores[eng_id, pref_build.evidence] = summary['weighted_score']
+        self.recorded_best = self.business_best()
+
+        self.inherited_evidence_summary = dict(
+            prior_runs=list(bundle.prior_runs),
+            target_scoring_version=self.scoring,
+            target_confirmation_policy=self.confirmation_policy['version'],
+            imported_engines=imported_engines,
+            imported_builds=imported_builds,
+            imported_qualities=imported_qualities,
+            imported_measures=imported_measures,
+            imported_samples=len(bundle.sample_screens),
+            imported_weight_rejections=len(bundle.weight_rejections),
+            skipped_receipts=list(bundle.skipped_receipts),
+            rescore_summary=list(bundle.rescore_summary),
+            inherited_best_eligible=self.recorded_best,
+        )
+        self._event('inherited_evidence_imported', **self.inherited_evidence_summary)
+        return self.inherited_evidence_summary
+
     def _artifact(self, kind, identity):
         if kind == 'harness':
             return self.lineage.get(identity).identity == identity
@@ -362,7 +482,7 @@ class Run:
         if kind in {'build', 'quality'}:
             result = self.receipts.get(identity)
             operation = 'develop_build' if kind == 'build' else 'develop_quality'
-            return result is not None and result.operation == operation and self.worker.verify(result) is True
+            return result is not None and result.operation == operation and self._verify_receipt(result)
         if kind == 'trusted_facts':
             return identity in self.facts and digest(canonical(self.facts[identity])) == identity
         if kind == 'harness_memory':
@@ -381,7 +501,7 @@ class Run:
     def _measure(self, artifact, identity):
         r = self.receipts.get(identity)
         return (r is not None and (r.engine, r.build, r.operation, r.status) ==
-                (artifact.engine, artifact.build, 'develop_measure', 'observed') and self.worker.verify(r) is True)
+                (artifact.engine, artifact.build, 'develop_measure', 'observed') and self._verify_receipt(r))
 
     def _wip(self, reference, parent):
         return reference in self.drafts and self.drafts[reference][0] == parent
@@ -413,8 +533,18 @@ class Run:
                 (self.left is None or self.left >= cap * count) and
                 (self.deadline is None or (self.deadline-monotonic())*1000 >= cap * count))
 
+    def _ensure_live_worker_build(self, engine, *, independent=False):
+        """Stage a live build on the current Worker without clobbering an authoritative inherited build."""
+        live = self.live_worker_builds.get(engine.digest)
+        if live is not None and (not independent or (live.data or {}).get('build_mode') == 'independent_cold'):
+            return live
+        res = self.develop('develop_build', engine, independent=independent, _preserve_authoritative=True)
+        need(res.get('status') == 'built', 'unable to stage live Worker build for inherited engine')
+        return self.live_worker_builds[engine.digest]
+
     def develop(self, op, engine, *, diagnostic_source=None, timing_pair=None, reference=None, independent=False,
-                profile_workload=None, stress=False, sample=None, sample_build=None, verify_replay=True, screen=False):
+                profile_workload=None, stress=False, sample=None, sample_build=None, verify_replay=True, screen=False,
+                _preserve_authoritative=False):
         need(op in self.reservations, 'operation not available in this run')
         need((op == 'develop_diagnostic') == (type(diagnostic_source) is str),
              'diagnostic source is required only for a diagnostic run')
@@ -424,11 +554,16 @@ class Run:
              'invalid screen request')
         cap = self.reservations[op]
         need(not self.worker_invalid and self._can_dispatch(cap), 'worker lease unavailable')
-        build = self.builds.get(engine.digest)
+        if op == 'develop_build':
+            build = self.live_worker_builds.get(engine.digest)
+        else:
+            build = self.builds.get(engine.digest)
         if sample is not None:
             need(op=='develop_quality' and self.tiered_sampling and sample_build is not None,'sampling is a trusted milestone operation')
             build=self.receipts[sample_build]
             need(build.engine==engine.digest and build.operation=='develop_build' and build.status=='built','unbound milestone build')
+            if build.evidence in self.inherited_receipts:
+                build = self._ensure_live_worker_build(engine)
         if independent:
             need(op == 'develop_build' and self.scoring, 'independent verification requires interactive exploration')
             build = None
@@ -436,14 +571,18 @@ class Run:
             ancestors, visited = self.parents.get(engine.digest, set()) - {None}, {engine.digest}
             while ancestors - visited:
                 level = sorted(ancestors - visited)
-                build = next((self.builds[item] for item in level if item in self.builds), None)
+                build = next((self.live_worker_builds[item] for item in level if item in self.live_worker_builds), None)
                 if build is not None:
                     break
                 visited.update(level)
                 ancestors = set().union(*(self.parents.get(item, set()) for item in level)) - {None}
         need(op == 'develop_build' or build is not None, 'candidate must be built before this operation')
+        if op in {'develop_diagnostic', 'develop_profile'} and build.evidence in self.inherited_receipts:
+            build = self._ensure_live_worker_build(engine)
+        elif screen and build.evidence in self.inherited_receipts:
+            build = self._ensure_live_worker_build(engine)
         qualified = self.qualified.get(engine.digest)
-        need(op != 'develop_measure' or stress or qualified is not None and qualified.build == build.evidence,
+        need(op != 'develop_measure' or stress or screen or qualified is not None and qualified.build == build.evidence,
              'scoring requires quality acceptance for the loaded build')
         if op == 'develop_build' and (getattr(engine, 'assets', None) or getattr(engine, 'python_deps', ())):
             need(self.assets is not None, 'controlled candidate assets require interactive exploration')
@@ -549,7 +688,14 @@ class Run:
             saved = self.journal.put('level3_worker_result', asdict(result))
             self._event('worker_settled', evidence=result.evidence, result_object=saved)
         if op == 'develop_build' and result.status == 'built':
-            self.builds[engine.digest] = result
+            self.live_worker_builds[engine.digest] = result
+            cert = self.is_certified_build(engine.digest, result)
+            if cert['certified']:
+                row['build_certification'] = cert
+                if cert['kind'] == 'certified_runtime_reuse':
+                    self._event('build_certified', engine=engine.digest, build=result.evidence, **cert)
+            if not _preserve_authoritative or engine.digest not in self.builds:
+                self.builds[engine.digest] = result
         if op == 'develop_quality' and result.status == 'valid':
             if self.weight_audit:
                 need(bool(result.data.get('weight_observation')), 'Worker did not collect registered weight telemetry')
@@ -666,8 +812,15 @@ class Run:
         if self.weight_audit:
             record = self.historical_best()
             if record and record['weighted_score'] > self.audited_best_scores.get((record['engine'], record['build']), float('-inf')):
-                self.audit_candidate('historical_best', self.qualified_builds[record['engine'], record['build']],
-                                     score=record['weighted_score'])
+                if self.confirmation_policy['sampling_trigger'] == 'historical_and_final':
+                    self.audit_candidate('historical_best', self.qualified_builds[record['engine'], record['build']],
+                                         score=record['weighted_score'])
+                else:
+                    self._event('historical_best_recorded',
+                                engine=record['engine'], build=record['build'],
+                                weighted_score=record['weighted_score'],
+                                sampling_deferred_to='final_nomination',
+                                confirmation_policy=self.confirmation_policy['version'])
                 self.audited_best_scores[record['engine'], record['build']] = record['weighted_score']
         best = self.business_best()
         if best != self.recorded_best:
@@ -740,8 +893,15 @@ class Run:
             if self.weight_audit:
                 record = self.historical_best()
                 if record and record['weighted_score'] > self.audited_best_scores.get((record['engine'], record['build']), float('-inf')):
-                    self.audit_candidate('historical_best', self.qualified_builds[record['engine'], record['build']],
-                                         score=record['weighted_score'])
+                    if self.confirmation_policy['sampling_trigger'] == 'historical_and_final':
+                        self.audit_candidate('historical_best', self.qualified_builds[record['engine'], record['build']],
+                                             score=record['weighted_score'])
+                    else:
+                        self._event('historical_best_recorded',
+                                    engine=record['engine'], build=record['build'],
+                                    weighted_score=record['weighted_score'],
+                                    sampling_deferred_to='final_nomination',
+                                    confirmation_policy=self.confirmation_policy['version'])
                     self.audited_best_scores[record['engine'],record['build']] = record['weighted_score']
             best = self.business_best()
             if best != self.recorded_best:
@@ -760,22 +920,28 @@ class Run:
         if self.scoring and self.frozen_e0_references:
             summary_jobs = [*self._frozen_job_rows(), *self.jobs]
             prior_provisional = None
+            prior_provisional_build = None
             for r in reversed(self.jobs):
                 if (r.get('operation') == 'develop_build' and r.get('engine') == engine.digest
                         and r.get('status') == 'built' and (r.get('data') or {}).get('build_mode') != 'independent_cold'):
-                    s_inc = business.summarize_build(summary_jobs, engine.digest, r['evidence'], self.score_policy)
+                    s_inc = business.summarize_build(summary_jobs, engine.digest, r['evidence'], self.score_policy,
+                                                     confirmation_policy=self.confirmation_policy)
                     if s_inc.get('weighted_score') is not None:
                         prior_provisional = s_inc['weighted_score']
+                        prior_provisional_build = r['evidence']
                         break
             build = self.builds.get(engine.digest)
             need(build is not None, 'candidate must be built before confirmation')
-            if (build.data or {}).get('build_mode') != 'independent_cold':
+            cert = self.is_certified_build(engine.digest, build)
+            mounted_live = build.evidence not in self.inherited_receipts
+            if not (cert['certified'] and mounted_live):
                 if cancelled is not None and cancelled.is_set():
                     return self.business_summary(engine.digest)
                 cold = self.develop('develop_build', engine, independent=True)
                 if cold['status'] != 'built':
                     return dict(self.business_summary(engine.digest), status='cold_build_failed', cold_build=cold)
                 build = self.builds[engine.digest]
+                cert = self.is_certified_build(engine.digest, build)
             qualified = self.qualified.get(engine.digest)
             if qualified is None or qualified.build != build.evidence:
                 if cancelled is not None and cancelled.is_set():
@@ -813,7 +979,8 @@ class Run:
                     need_rep = summary.get('verified_replays', 0) < 1
                     self._measure_against_frozen(engine, pair=extra[0], verify_replay=need_rep)
                     summary = self.business_summary(engine.digest)
-            if prior_provisional is not None and summary.get('weighted_score') is not None:
+            if (prior_provisional is not None and prior_provisional_build != build.evidence
+                    and summary.get('weighted_score') is not None):
                 ratio_vs_inc = summary['weighted_score'] / prior_provisional
                 self._event('confirm_cold_consistency', engine=engine.digest, build=build.evidence,
                             incremental_provisional_score=prior_provisional,
@@ -821,6 +988,8 @@ class Run:
                             cold_over_incremental=ratio_vs_inc)
                 summary = dict(summary, incremental_provisional_score=prior_provisional,
                                cold_over_incremental=ratio_vs_inc)
+            if cert.get('certified'):
+                summary = dict(summary, build_certification=cert)
             return summary
         count = max(0, business.MIN_PAIRS - summary['pairs'])
         if count == 0:
@@ -839,7 +1008,8 @@ class Run:
         build = self.builds.get(engine)
         summary_jobs = [*self._frozen_job_rows(), *self.jobs] if self.frozen_e0_references else self.jobs
         summary=business.summarize_build(summary_jobs, engine, build.evidence if build else '',
-                                         self.score_policy if self.scoring in business.NATURAL_VERSIONS else self.scoring)
+                                         self.score_policy if self.scoring in business.NATURAL_VERSIONS else self.scoring,
+                                         confirmation_policy=self.confirmation_policy)
         if self.weight_audit:
             summary['gain_status']=weights.PROVISIONAL
             if build and (screen:=self.sample_screens.get((engine,build.evidence,'historical_best'))):
@@ -854,7 +1024,12 @@ class Run:
         return any(k[0] == engine and r['decision'] == 'different' for k,r in self.sample_screens.items())
 
     def weight_rejected(self, engine, build):
-        return self.weight_audit and (self.journal.path.parent/'weight-audit/rejections'/engine/build).is_file()
+        return bool(
+            self.weight_audit and (
+                (engine, build) in self.inherited_weight_rejections
+                or (self.journal.path.parent/'weight-audit/rejections'/engine/build).is_file()
+            )
+        )
 
     def business_best(self):
         eligible = []
@@ -922,7 +1097,8 @@ class Run:
         for (engine, build), quality in self.qualified_builds.items():
             if self.weight_rejected(engine,build) or self.sampling_rejected(engine): continue
             summary = business.summarize_build(summary_jobs, engine, build, self.score_policy
-                                               if self.scoring in business.NATURAL_VERSIONS else self.scoring)
+                                               if self.scoring in business.NATURAL_VERSIONS else self.scoring,
+                                               confirmation_policy=self.confirmation_policy)
             if summary['eligible_for_delivery']:
                 eligible.append((summary['weighted_score'], engine, build, quality.quality))
         if eligible:
@@ -1444,6 +1620,7 @@ class Run:
             if self.scoring:
                 scoring_extras = dict(
                     business_policy=self.score_policy,
+                    confirmation_policy=self.confirmation_policy,
                     best_eligible=self.business_best(),
                     historical_best=self.historical_best(),
                     latest_checkpoint=self.latest_checkpoint,
@@ -1460,6 +1637,8 @@ class Run:
                     ],
                     harness_versions=list(self.lineage.catalogue()),
                     history_archive=self.history.summary(),
+                    **({'inherited_evidence': self.inherited_evidence_summary}
+                       if self.inherited_evidence_summary is not None else {}),
                     **({'external_protocol_change_notice': self.protocol_change_notice}
                        if self.protocol_change_notice is not None else {}),
                 )
@@ -1564,12 +1743,12 @@ class Run:
                 summary = self.business_summary(chosen.engine)
                 if not summary['eligible_for_delivery']:
                     return 409, dict(status='business_qualification_required', qualification=summary)
-                if not continuous and self.builds[chosen.engine].data.get('build_mode') != 'independent_cold':
+                if not continuous and not self.is_certified_build(chosen.engine, self.builds[chosen.engine])['certified']:
                     return 409, dict(status='independent_cold_build_required')
             need(not self.require_measurement or (chosen.engine, chosen.build) in self.measurements,
                  'delivery requires verified development timing of the selected build')
             if self.tiered_sampling:
-                if self.builds[chosen.engine].data.get('build_mode')!='independent_cold':
+                if not self.is_certified_build(chosen.engine, self.builds[chosen.engine])['certified']:
                     return 409,dict(status='independent_cold_build_required')
                 final_sampling=self.milestone_screen(chosen,'final_nomination')
                 if final_sampling['decision']!='pass': return 409,dict(status='final_sampling_not_passed',sampling=final_sampling)
@@ -1625,7 +1804,8 @@ def _budget_limited(model):
 def explore(output, contract, worker, launcher, lease_factory, runtime, prompt, limits, *, node_ms, calls,
             reservations, research=None, holdout_review=None, bootstrap_measure=False, paired_timing=False, scoring=None,
             consecutive_failure_limit=3, seed_engine=None, resume=None, continuous=False, notify=None, weight_audit=None,
-            frozen_e0_references=None, protocol_change_notice=None, history_roots=None, trace_dir=None, current_run_id=None):
+            frozen_e0_references=None, protocol_change_notice=None, history_roots=None, trace_dir=None, current_run_id=None,
+            confirmation_policy=None, inherit_prior_evidence=False, inherited_evidence=None):
     """Run a fresh exploration. Live admission remains the invoking trusted CLI's responsibility."""
     output = Path(output)
     output.mkdir(exist_ok=False)
@@ -1636,6 +1816,7 @@ def explore(output, contract, worker, launcher, lease_factory, runtime, prompt, 
          scoring.get('version') in business.NATURAL_VERSIONS, 'continuous exploration requires metered natural EOS')
     need(seed_engine is None or scoring and bootstrap_measure and paired_timing, 'seed candidate requires paired engineering scoring')
     need(resume is None or seed_engine is not None, 'portable resume requires a seed engine')
+    resolved_conf_policy = conf_policy.resolve_confirmation_policy(confirmation_policy)
     lineage = Lineage(output/'harness-lineage', runtime)
     lineage.initialize(Snapshot.make({}, EMPTY, runtime))
     merged_history_roots = []
@@ -1663,6 +1844,7 @@ def explore(output, contract, worker, launcher, lease_factory, runtime, prompt, 
             journal.event('weights/policy', {'policy':weight_audit})
         if scoring:
             journal.event('business_scoring/policy', business.resolve_policy(scoring))
+        journal.event('confirmation_policy/policy', resolved_conf_policy)
         if holdout_review is not None:
             metadata, approved_hash = holdout_review
             register_review(journal, metadata, approved_sha256=approved_hash)
@@ -1671,7 +1853,8 @@ def explore(output, contract, worker, launcher, lease_factory, runtime, prompt, 
                     continuous=continuous, notify=notify, weight_audit=weight_audit,
                     frozen_e0_references=frozen_e0_references, protocol_change_notice=protocol_change_notice,
                     history_roots=merged_history_roots, current_trace_dir=trace_dir,
-                    current_run_id=current_run_id or output.parent.name or 'current')
+                    current_run_id=current_run_id or output.parent.name or 'current',
+                    confirmation_policy=resolved_conf_policy)
         e0 = contract.from_args({'files': {}})
         state.e0 = e0
         state.add_engine(e0)
@@ -1697,19 +1880,62 @@ def explore(output, contract, worker, launcher, lease_factory, runtime, prompt, 
                     compare_dev(reference, reference, scoring_version=state.scoring)  # Reject malformed metrics before opening Pi.
                     state.reference = reference
                     state._event('development_reference', engine=e0.digest, evidence=state.reference.evidence)
+            if holdout_review is None and state.score_policy and state.frozen_e0_references:
+                bundle = inherited_evidence
+                if bundle is None and inherit_prior_evidence and merged_history_roots:
+                    e0_env = (state.builds[e0.digest].data or {}).get('environment_sha256')
+                    bundle = inherit.load_inherited_evidence(
+                        merged_history_roots,
+                        contract=contract,
+                        frozen_e0_references=state.frozen_e0_references,
+                        target_score_policy=state.score_policy,
+                        confirmation_policy=state.confirmation_policy,
+                        expected_environment_sha256=e0_env,
+                        weight_audit=weight_audit,
+                    )
+                if bundle is not None:
+                    state.import_inherited_evidence(bundle)
             if resume is not None and resume.get('asset_identities') and state.assets is not None:
                 state.assets.import_objects(resume['asset_root'], resume['asset_identities'])
             initial = e0
             if seed_engine is not None and seed_engine.digest != e0.digest:
-                state.add_engine(seed_engine, e0.digest)
-                built = state.develop('develop_build', seed_engine)
-                if built['status'] == 'built':
-                    quality = state.develop('develop_quality', seed_engine)
-                    if quality['status'] == 'valid':
-                        measured = state.measure_pair(seed_engine)
-                        if measured['status'] == 'observed':
-                            initial = seed_engine
-                state._event('seed_candidate_retested', seed=seed_engine.digest, starting_engine=initial.digest)
+                if seed_engine.digest not in state.engines:
+                    state.add_engine(seed_engine, e0.digest)
+                seed_build = state.builds.get(seed_engine.digest)
+                seed_qual = state.qualified.get(seed_engine.digest)
+                seed_summary = state.business_summary(seed_engine.digest) if (seed_build and seed_qual and seed_qual.build == seed_build.evidence) else None
+                seed_inherited_ok = bool(
+                    seed_build is not None
+                    and seed_build.evidence in state.inherited_receipts
+                    and seed_qual is not None
+                    and seed_qual.build == seed_build.evidence
+                    and (seed_engine.digest, seed_build.evidence) in state.measurements
+                    and seed_summary is not None
+                    and seed_summary.get('pairs', 0) >= 1
+                    and seed_summary.get('status') not in {
+                        'regression', 'sampling_different', 'weight_audit_rejected',
+                        'timed_output_mismatch', 'output_replay_mismatch', 'workload_drift',
+                    }
+                )
+                if seed_inherited_ok:
+                    initial = seed_engine
+                    state._event('seed_candidate_inherited',
+                                 seed=seed_engine.digest,
+                                 starting_engine=initial.digest,
+                                 build=seed_build.evidence,
+                                 status=seed_summary.get('status'),
+                                 eligible_for_delivery=seed_summary.get('eligible_for_delivery'),
+                                 weighted_score=seed_summary.get('weighted_score'),
+                                 skipped_retest=True)
+                else:
+                    built = state.develop('develop_build', seed_engine)
+                    if built['status'] == 'built':
+                        quality = state.develop('develop_quality', seed_engine)
+                        if quality['status'] == 'valid':
+                            measured = state.measure_pair(seed_engine)
+                            if measured['status'] == 'observed':
+                                initial = seed_engine
+                    state._event('seed_candidate_retested', seed=seed_engine.digest, starting_engine=initial.digest)
             wip_id = None
             if resume is not None:
                 if initial.digest == seed_engine.digest:
@@ -1858,11 +2084,13 @@ def explore(output, contract, worker, launcher, lease_factory, runtime, prompt, 
                 operation, value = state.pending or ('continue', None)
                 if operation == 'nominate':
                     proposed, checkpoint, score = value
+                    cert_info = state.is_certified_build(proposed.engine, state.builds[proposed.engine])
                     proposal = state.lifecycle.nominate(segment, proposed, checkpoint, active_harness=lineage.active().identity,
-                                  score=score, cold_verified=state.builds[proposed.engine].data.get('build_mode') == 'independent_cold')
+                                  score=score, cold_verified=cert_info['certified'])
                     state.audit_candidate('final_nomination', proposed, segment=segment)
                     state.stage_proposals.append(proposal)
-                    state._event('stage_proposal', **proposal)
+                    state._event('stage_proposal', **proposal, build_certification=cert_info,
+                                 confirmation_policy=state.confirmation_policy['version'])
                 else:
                     checkpoint = value or state.continuation_checkpoint(last)
                 marker = best['weighted_score'] if best else float('-inf')
@@ -1962,10 +2190,14 @@ def explore(output, contract, worker, launcher, lease_factory, runtime, prompt, 
             if notify:
                 notify('exploration_paused', dict(cause=reason, checkpoint=state.latest_checkpoint))
         result = dict(status=('pending_weight_review' if weight_audit else 'delivered') if final else 'incomplete', stop_cause=reason, final=final, segments=rows,
-                      jobs=state.jobs, events=state.events, last_checkpoint=last, node_ms=sum(job.get('node_ms', job['reserved_ms']) for job in state.jobs),
+                      jobs=state.jobs, events=state.events, last_checkpoint=last,
+                      node_ms=sum(job.get('node_ms', job['reserved_ms']) for job in state.jobs if not job.get('inherited')),
                       development_reference=state.reference.evidence if state.reference else None,
                       wallet=dict(input=spent_input, output=spent_output, requests=spent_requests), failure=failure,
-                      wall_ms=max(0, round((monotonic()-started)*1000)))
+                      wall_ms=max(0, round((monotonic()-started)*1000)),
+                      confirmation_policy=state.confirmation_policy)
+        if state.inherited_evidence_summary is not None:
+            result['inherited_evidence'] = state.inherited_evidence_summary
         if weight_audit:
             result.update(weight_audit=weight_audit, gain_status=weights.PROVISIONAL)
         if scoring:

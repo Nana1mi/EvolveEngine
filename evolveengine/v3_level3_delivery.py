@@ -125,7 +125,17 @@ def _verify(run, contract, proposal_segment=None):
           (quality.get('engine'), quality.get('build')) == (chosen['engine'], chosen['build']),
           'Chosen Engine, build and quality receipts do not match')
     if scoring:
-        _need(build['data'].get('build_mode') == 'independent_cold', 'Business delivery requires a cold build')
+        from . import v3_level3_policy as conf_policy
+        cpolicy = conf_policy.resolve_confirmation_policy(result.get('confirmation_policy'))
+        cert = build.get('build_certification') or {}
+        certified_reuse = (
+            cpolicy['allow_runtime_reuse_certification']
+            and cert.get('certified') is True
+            and cert.get('kind') == 'certified_runtime_reuse'
+            and cert.get('policy') == cpolicy['version']
+        )
+        _need(build['data'].get('build_mode') == 'independent_cold' or certified_reuse,
+              'Business delivery requires a cold build')
     measurements = []
     database = (run / 'run/trajectory.sqlite3').resolve()
     with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True)) as db:
@@ -223,7 +233,7 @@ def _verify(run, contract, proposal_segment=None):
             durable_jobs = [json.loads(row[0]) for row in db.execute(
                 "SELECT content FROM events WHERE id LIKE 'dispatch/%' ORDER BY id")]
             _need([r['evidence'] for r in durable_jobs if r['operation'] == 'worker_settled'] ==
-                  [r['evidence'] for r in result['jobs'] if 'evidence' in r],
+                  [r['evidence'] for r in result['jobs'] if 'evidence' in r and not r.get('inherited')],
                   'Business measurement order differs from Worker settlements')
             _need(not any(r['operation'] in {'development_timed_output_mismatch','development_output_replay_mismatch',
                                            'development_workload_drift'} and r['engine'] == chosen['engine']
@@ -231,7 +241,8 @@ def _verify(run, contract, proposal_segment=None):
                   'Chosen build has a timed output mismatch')
             summary_jobs = [*frozen_list, *result['jobs']] if frozen_list else result['jobs']
             summary = business.summarize_build(summary_jobs, chosen['engine'], chosen['build'],
-                                               business.VERSION if scoring['version'] == business.VERSION else scoring)
+                                               business.VERSION if scoring['version'] == business.VERSION else scoring,
+                                               confirmation_policy=result.get('confirmation_policy'))
             if scoring and 'replay_audit_floors' in scoring and 'historical_sampling' in score:
                 hist=score['historical_sampling']
                 if hist['decision']!='incomplete': _sampling_proof(db,jobs,chosen,e0_id,'historical_best',hist)

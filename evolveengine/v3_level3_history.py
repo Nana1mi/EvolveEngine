@@ -305,15 +305,27 @@ def _job_compact_performance(job: dict, recorded_version: str | None) -> dict | 
 
 
 def _v3_1_rescore_single_job(job: dict, frozen_e0_by_ev: dict, current_policy: dict | None) -> dict | None:
-    """Compute a clearly labeled offline v3.1 normalized w4_cold_e2e preview for a legacy v3 measure job."""
-    if not current_policy or current_policy.get('version') != business.WORKBUDDY_V3_1_VERSION:
+    """Compute a clearly labeled offline v3.1+ preview for a legacy v3/v3.1 measure job."""
+    if not current_policy or current_policy.get('version') not in business.WORKBUDDY_V3_1_PLUS_VERSIONS:
         return None
+    target_ver = current_policy['version']
     perf = job.get('performance')
     if not isinstance(perf, dict):
         return None
     rec_ver = perf.get('scoring_version')
-    if rec_ver == business.WORKBUDDY_V3_1_VERSION:
+    if rec_ver == target_ver:
         return None
+    # Legacy v3 -> v3.1+ requires recomputing normalized w4_cold_e2e from per-request telemetry.
+    if rec_ver == business.WORKBUDDY_V3_1_VERSION and target_ver == business.WORKBUDDY_V3_2_VERSION:
+        gr = perf.get('guardrail_ratios') or {}
+        return dict(
+            protocol_version=target_ver,
+            derived_offline_from_archived_receipts=True,
+            does_not_overwrite_recorded_verdict=True,
+            formula=f'uniform scene floor {business.WORKBUDDY_V3_2_SCENE_FLOOR} on recorded v3.1 ratios',
+            w4_cold_e2e_ratio_v3_1=gr.get('w4_cold_e2e'),
+            w4_cold_e2e_unobservable=bool(perf.get('w4_cold_e2e_unobservable')),
+        )
     ref_ev = perf.get('reference')
     ref_row = frozen_e0_by_ev.get(ref_ev) if isinstance(ref_ev, str) else None
     cand_data = job.get('data') or {}
@@ -331,7 +343,7 @@ def _v3_1_rescore_single_job(job: dict, frozen_e0_by_ev: dict, current_policy: d
         else ref_cold['w4_cold_normalized_e2e_ms'] / cand_cold['w4_cold_normalized_e2e_ms']
     )
     return dict(
-        protocol_version=business.WORKBUDDY_V3_1_VERSION,
+        protocol_version=target_ver,
         derived_offline_from_archived_receipts=True,
         does_not_overwrite_recorded_verdict=True,
         formula=f'ttft_ms + ({business.W4_COLD_NORM_TARGET_TOKENS} - 1) * tpot_ms',
@@ -347,15 +359,16 @@ def _v3_1_rescore_single_job(job: dict, frozen_e0_by_ev: dict, current_policy: d
 
 def _v3_1_rescore_build(jobs: list[dict], frozen_e0_rows: list[dict], frozen_e0_by_ev: dict,
                         engine_id: str, build_ev: str, current_policy: dict | None) -> dict | None:
-    if not current_policy or current_policy.get('version') != business.WORKBUDDY_V3_1_VERSION or not build_ev:
+    if not current_policy or current_policy.get('version') not in business.WORKBUDDY_V3_1_PLUS_VERSIONS or not build_ev:
         return None
+    target_ver = current_policy['version']
     rebuilt_jobs = [*frozen_e0_rows]
-    has_v3_measure = False
+    has_prior_measure = False
     for j in jobs:
         if (j.get('engine'), j.get('build')) == (engine_id, build_ev) and isinstance(j.get('performance'), dict):
             rescore = _v3_1_rescore_single_job(j, frozen_e0_by_ev, current_policy)
             if rescore is not None:
-                has_v3_measure = True
+                has_prior_measure = True
                 jp = dict(j)
                 p = dict(j['performance'])
                 gr = dict(p.get('guardrail_ratios') or {})
@@ -363,19 +376,19 @@ def _v3_1_rescore_build(jobs: list[dict], frozen_e0_rows: list[dict], frozen_e0_
                 p['guardrail_ratios'] = gr
                 if rescore['w4_cold_e2e_unobservable']:
                     p['w4_cold_e2e_unobservable'] = True
-                p['scoring_version'] = business.WORKBUDDY_V3_1_VERSION
+                p['scoring_version'] = target_ver
                 jp['performance'] = p
                 rebuilt_jobs.append(jp)
                 continue
         rebuilt_jobs.append(j)
-    if not has_v3_measure:
+    if not has_prior_measure:
         return None
     try:
         summary = business.summarize_build(rebuilt_jobs, engine_id, build_ev, current_policy)
     except ValueError:
         return None
     return dict(
-        protocol_version=business.WORKBUDDY_V3_1_VERSION,
+        protocol_version=target_ver,
         derived_offline_from_archived_receipts=True,
         does_not_overwrite_recorded_verdict=True,
         status=summary.get('status'),

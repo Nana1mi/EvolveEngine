@@ -41,6 +41,9 @@ def _read_published_bundle_json(bundle_root: Path, *parts: str, cap: int = 16 <<
     return json.loads(raw)
 
 
+ALL_LINEAGE_ID = 'all-lineage'
+
+
 class Store:
     def __init__(self, live, *, archive=ARCHIVE, published=None):
         self.live = live
@@ -50,8 +53,119 @@ class Store:
             raise ValueError('local run id conflicts with an archive')
         self.cache = {}
         self.locks = {name: threading.Lock() for name in self.live.keys() | self.published.keys()}
+        self._lineage_lock = threading.Lock()
+
+    def _controller_run_ids(self):
+        return [*self.live.keys(), *self.published.keys()]
+
+    def _lineage_order(self):
+        """Return the active continuous lineage of registered runs in oldest-to-newest order.
+
+        When explicit ``history-chain.json`` ancestry connects 2+ registered runs, stitch only
+        the connected lineage component of the primary (first) live run so unrelated published
+        archive experiments are never spliced into the curve. Otherwise prefer ``self.live``
+        when 2+ live runs are registered, falling back to controller runs sharing the same
+        scoring family.
+        """
+        ids = self._controller_run_ids()
+        if len(ids) < 2:
+            return ids
+        # Map resolved root paths (and directory basenames as published fallback) to run IDs
+        path_to_id = {}
+        for rid, rpath in self.live.items():
+            try:
+                path_to_id[Path(rpath).resolve()] = rid
+            except OSError:
+                pass
+        parents = {rid: [] for rid in ids}
+        children = {rid: [] for rid in ids}
+        has_chain_edge = False
+        for rid, rpath in self.live.items():
+            chain = Path(rpath) / 'run' / 'history-chain.json'
+            if chain.is_file() and not chain.is_symlink():
+                try:
+                    doc = json.loads(chain.read_bytes())
+                    for entry in (doc.get('prior_runs') or []):
+                        p = entry.get('path')
+                        if isinstance(p, str):
+                            anc_id = path_to_id.get(Path(p).resolve())
+                            if anc_id and anc_id != rid and anc_id not in parents[rid]:
+                                parents[rid].append(anc_id)
+                                children[anc_id].append(rid)
+                                has_chain_edge = True
+                except (OSError, ValueError):
+                    pass
+
+        selected = list(ids)
+        if has_chain_edge:
+            # Pick the primary live run (first registered live run with a chain edge, else first chained run)
+            chained = [r for r in self.live if parents[r] or children[r]]
+            seed = chained[0]
+            comp = set()
+            stack = [seed]
+            while stack:
+                cur = stack.pop()
+                if cur in comp:
+                    continue
+                comp.add(cur)
+                for nxt in (*parents[cur], *children[cur]):
+                    if nxt not in comp:
+                        stack.append(nxt)
+            selected = [r for r in ids if r in comp]
+        elif len(self.live) >= 2:
+            selected = list(self.live.keys())
+        else:
+            def _family(rid):
+                try:
+                    doc = json.loads(self.snapshot(rid)[1])
+                    ver = str((doc.get('scoring') or {}).get('version') or '')
+                    if ver.startswith('workbuddy-agent-serving-v3'):
+                        return 'workbuddy-v3'
+                    if ver.startswith('workbuddy-agent-serving-v2'):
+                        return 'workbuddy-v2'
+                    return ver or 'legacy'
+                except (OSError, ValueError, KeyError):
+                    return 'unknown'
+            primary_family = _family(ids[0])
+            same_family = [r for r in ids if _family(r) == primary_family]
+            if len(same_family) >= 2:
+                selected = same_family
+
+        # Compute earliest timestamp fallback for ordering runs without explicit chain links
+        first_ts = {}
+        for pos, rid in enumerate(selected):
+            try:
+                doc = json.loads(self.snapshot(rid)[1])
+                times = [e['at_ms'] for e in (doc.get('events') or []) if isinstance(e.get('at_ms'), (int, float))]
+                first_ts[rid] = (min(times) if times else float('inf'), pos)
+            except (OSError, ValueError, KeyError):
+                first_ts[rid] = (float('inf'), pos)
+        ordered = []
+        remaining = list(selected)
+        while remaining:
+            ready = [r for r in remaining if all(p in ordered for p in parents[r] if p in selected)]
+            if not ready:
+                ready = list(remaining)
+            ready.sort(key=lambda r: first_ts[r])
+            pick = ready[0]
+            ordered.append(pick)
+            remaining.remove(pick)
+        return ordered
+
+    def has_lineage(self):
+        if ALL_LINEAGE_ID in self.live or ALL_LINEAGE_ID in self.published or ALL_LINEAGE_ID in self.archive:
+            return False
+        return len(self._lineage_order()) >= 2
+
+    def lineage_info(self):
+        if not self.has_lineage():
+            return None
+        ordered = self._lineage_order()
+        return dict(id=ALL_LINEAGE_ID, label='ALL RUNS (CONTINUOUS LINEAGE)', mode='controller', runs=ordered)
 
     def contains(self, name):
+        if name == ALL_LINEAGE_ID and self.has_lineage():
+            return True
         return name in self.live or name in self.archive or name in self.published
 
     def runs(self):
@@ -91,6 +205,11 @@ class Store:
         return revision, encode(dict(doc, revision=revision))
 
     def snapshot(self, name):
+        if name == ALL_LINEAGE_ID and self.has_lineage():
+            with self._lineage_lock:
+                ordered = self._lineage_order()
+                snaps = [json.loads(self.snapshot(rid)[1]) for rid in ordered]
+                return self.payload(projection.stitch_runs(snaps, lineage_id=ALL_LINEAGE_ID))
         if name in self.archive:
             return self.payload(self.archive[name])
         with self.locks[name]:
@@ -109,7 +228,17 @@ class Store:
             self.cache[name] = (monotonic(), result)
             return result
 
+    def _lineage_latest(self):
+        ordered = self._lineage_order()
+        return ordered[-1] if ordered else None
+
     def trace(self, name, **params):
+        if name == ALL_LINEAGE_ID and self.has_lineage():
+            latest = self._lineage_latest()
+            return self.trace(latest, **params) if latest else {
+                'has_trace_content': False, 'total_turns': 0, 'matched_turns': 0,
+                'offset': 0, 'limit': 40, 'segments': [], 'tools': [], 'turns': [],
+            }
         if name in self.live:
             return detail.trace_view(self.live[name], **params)
         bundle = self._bundle_root(name)
@@ -147,6 +276,13 @@ class Store:
                 'segments': [], 'tools': [], 'turns': []}
 
     def blob(self, name, blob_sha):
+        if name == ALL_LINEAGE_ID and self.has_lineage():
+            for rid in reversed(self._lineage_order()):
+                try:
+                    return self.blob(rid, blob_sha)
+                except LookupError:
+                    continue
+            raise LookupError('blob unavailable in lineage')
         if name in self.live:
             return detail.read_run_blob(self.live[name], blob_sha)
         bundle = self._bundle_root(name)
@@ -160,6 +296,13 @@ class Store:
         raise LookupError('blob unavailable for this run')
 
     def candidate(self, name, engine_sha):
+        if name == ALL_LINEAGE_ID and self.has_lineage():
+            for rid in reversed(self._lineage_order()):
+                try:
+                    return self.candidate(rid, engine_sha)
+                except LookupError:
+                    continue
+            raise LookupError('candidate detail unavailable in lineage')
         if name in self.live:
             return detail.candidate_detail(self.live[name], name, engine_sha)
         bundle = self._bundle_root(name)
@@ -168,6 +311,9 @@ class Store:
         raise LookupError('candidate detail unavailable for this run')
 
     def waterfall(self, name):
+        if name == ALL_LINEAGE_ID and self.has_lineage():
+            latest = self._lineage_latest()
+            return self.waterfall(latest) if latest else {'total_wall_ms': 0.0, 'breakdown': {}, 'lanes': [], 'spans': []}
         if name in self.live:
             return detail.waterfall_view(self.live[name], name)
         bundle = self._bundle_root(name)
@@ -179,6 +325,9 @@ class Store:
         return {'total_wall_ms': 0.0, 'breakdown': {}, 'lanes': [], 'spans': []}
 
     def research(self, name):
+        if name == ALL_LINEAGE_ID and self.has_lineage():
+            latest = self._lineage_latest()
+            return self.research(latest) if latest else {'available': False, 'searches': [], 'fetches': [], 'pages': [], 'reuses': []}
         if name in self.live:
             return detail.research_view(self.live[name])
         bundle = self._bundle_root(name)
@@ -190,6 +339,13 @@ class Store:
         return {'available': False, 'searches': [], 'fetches': [], 'pages': [], 'reuses': []}
 
     def research_page(self, name, page_id):
+        if name == ALL_LINEAGE_ID and self.has_lineage():
+            for rid in reversed(self._lineage_order()):
+                try:
+                    return self.research_page(rid, page_id)
+                except LookupError:
+                    continue
+            raise LookupError('research page unavailable')
         if name in self.live:
             return detail.read_research_page(self.live[name], page_id)
         bundle = self._bundle_root(name)
@@ -198,6 +354,11 @@ class Store:
         raise LookupError('research page unavailable')
 
     def harness(self, name, left=None, right=None):
+        if name == ALL_LINEAGE_ID and self.has_lineage():
+            latest = self._lineage_latest()
+            return self.harness(latest, left=left, right=right) if latest else {
+                'active_harness': None, 'loaded_harness': None, 'versions': [], 'diff_left': None, 'diff_right': None, 'diff': []
+            }
         if name in self.live:
             return detail.harness_view(self.live[name], name, left=left, right=right)
         bundle = self._bundle_root(name)
@@ -209,6 +370,9 @@ class Store:
         return {'active_harness': None, 'loaded_harness': None, 'versions': [], 'diff_left': None, 'diff_right': None, 'diff': []}
 
     def context(self, name):
+        if name == ALL_LINEAGE_ID and self.has_lineage():
+            latest = self._lineage_latest()
+            return self.context(latest) if latest else {'points': []}
         if name in self.live:
             return detail.context_growth_view(self.live[name])
         bundle = self._bundle_root(name)
@@ -359,7 +523,15 @@ class Handler(BaseHTTPRequestHandler):
         if url.query and not allow_query:
             return self.fail(404)
         if path == '/api/runs':
-            return self.respond(encode(dict(schema_version=1, runs=self.server.store.runs())))
+            payload = dict(schema_version=1, runs=self.server.store.runs())
+            lineage = self.server.store.lineage_info()
+            if lineage is not None:
+                payload['lineage'] = lineage
+            return self.respond(encode(payload))
+        if path == '/api/lineage/snapshot':
+            if not self.server.store.has_lineage():
+                return self.fail(404)
+            return self.respond(self.server.store.snapshot(ALL_LINEAGE_ID)[1])
         if match := re.fullmatch(r'/api/runs/([a-z0-9][a-z0-9_-]{0,47})/(snapshot|events|trace|waterfall|research|harness|context)', path):
             name, endpoint = match.groups()
             if not self.server.store.contains(name):

@@ -47,9 +47,10 @@ function useRuns() {
   useEffect(() => {
     const controller = new AbortController()
     fetch('/api/runs', { signal: controller.signal }).then(r => { if (!r.ok) throw Error(); return r.json() }).then(r => {
-      setRuns(r.runs)
+      const list: RunInfo[] = r.lineage ? [{ ...r.lineage, is_lineage: true }, ...(r.runs ?? [])] : (r.runs ?? [])
+      setRuns(list)
       const id = new URLSearchParams(location.search).get('run')
-      setRun(r.runs.find((v: RunInfo) => v.id === id)?.id ?? r.runs[0]?.id ?? '')
+      setRun(list.find((v: RunInfo) => v.id === id)?.id ?? list[0]?.id ?? '')
     }).catch(() => { if (!controller.signal.aborted) setError('Could not list runs. Check the local Observatory process.') })
     return () => controller.abort()
   }, [])
@@ -285,7 +286,30 @@ function Resources({ s }: { s: Snapshot }) {
         ['Projected request records', num(r.model_records, 0)],
         ['Full trace capture', s.has_trace_content ? <Badge tone="good">Recorded</Badge> : <Badge tone="warn">Metadata only</Badge>],
         ['Scoring policy', s.scoring?.version ?? 'Legacy'],
+        ['Confirmation policy', s.confirmation_policy?.version ?? 'legacy-independent-cold-v1'],
       ]} /></Section>
+      {s.run_breakdown && s.run_breakdown.length > 0 && (
+        <Section kicker="CROSS-RUN AUDIT" title="Per-run resource breakdown (deduplicated)">
+          <div className="table-scroll">
+            <table className="table">
+              <thead><tr><th>Run</th><th>Scoring</th><th>Confirmation</th><th>Wall</th><th>Node</th><th>Tokens (in/out)</th><th>Points</th></tr></thead>
+              <tbody>
+                {s.run_breakdown.map(row => (
+                  <tr key={row.id}>
+                    <td className="mono">{row.id}</td>
+                    <td><Badge tone="muted">{row.scoring_version?.replace('workbuddy-agent-serving-', '') ?? 'legacy'}</Badge></td>
+                    <td className="mono">{row.confirmation_policy ?? 'legacy'}</td>
+                    <td className="mono">{duration(row.wall_ms)}</td>
+                    <td className="mono">{duration(row.node_ms)}</td>
+                    <td className="mono">{compact(row.input_tokens)} / {compact(row.output_tokens)}</td>
+                    <td className="mono">{row.points_count}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </Section>
+      )}
     </div>
   )
 }
@@ -371,7 +395,7 @@ function App() {
     !acc || (m.high ? Number(yvalue(pt, metric, effectiveScene)) > Number(yvalue(acc, metric, effectiveScene)) : Number(yvalue(pt, metric, effectiveScene)) < Number(yvalue(acc, metric, effectiveScene))) ? pt : acc, undefined)
   const events = s?.events ?? []
   const sessions = new Set(events.map(e => e.session).filter(has))
-  const summaryEvents = events.filter(e => ['comparison', 'operator_measurement', 'engine_registered', 'harness_submit', 'harness_activate', 'delivery', 'run_settlement', 'checkpoint_saved', 'pause', 'resume', 'infrastructure_change'].includes(e.kind) || e.failure)
+  const summaryEvents = events.filter(e => ['comparison', 'operator_measurement', 'engine_registered', 'harness_submit', 'harness_activate', 'delivery', 'run_settlement', 'checkpoint_saved', 'pause', 'resume', 'infrastructure_change', 'protocol_transition', 'external_protocol_change_notice', 'inherited_evidence_imported', 'seed_candidate_inherited', 'build_certified', 'historical_best_recorded'].includes(e.kind) || e.failure)
   const traceEngine = selectedRow?.engine ?? p?.engine ?? candidateEngine
   const scoped = (rows: EventRow[]) => scope && traceEngine ? rows.filter(e => e.engine === traceEngine) : rows
   const chartAxisOptions = axisList.map(a => ({ ...a, disabled: a.key !== 'index' && !visible.some(pt => has(xvalue(pt, a.key))) }))
@@ -417,7 +441,7 @@ function App() {
         <main id="main-content">
           <div className="hero">
             <div>
-              <div className="eyebrow hero-kicker"><i /> LEVEL 3 <span>/</span> {isWorkBuddyV2(s) ? 'WORKBUDDY V2 AGENT SERVING' : 'ENGINEERING EXPLORATION'}</div>
+              <div className="eyebrow hero-kicker"><i /> LEVEL 3 <span>/</span> {s?.is_continuous_lineage ? `CONTINUOUS LINEAGE (${s.lineage_runs?.length ?? 0} RUNS) · ${(s.scoring?.version ?? 'WORKBUDDY').replace('workbuddy-agent-serving-', '').toUpperCase()}` : isWorkBuddyV2(s) ? `WORKBUDDY ${(s?.scoring?.version ?? 'v2').replace('workbuddy-agent-serving-', '').toUpperCase()} AGENT SERVING` : 'ENGINEERING EXPLORATION'}</div>
               <h1>{text.title}</h1>
               <p>{text.subtitle}</p>
             </div>
@@ -455,7 +479,13 @@ function App() {
                       )}
                     </div>
                     <Curve points={chartData} selected={selectedRow ? undefined : p?.id} metric={metric} axis={currentAxis} scene={effectiveScene} onSelect={select} delivered={s.delivery?.point_id}
-                      infrastructure={events.flatMap(e => { const x = currentAxis === 'effective_ms' ? e.effective_ms : currentAxis === 'wall_ms' ? e.wall_ms : undefined; return e.kind === 'infrastructure_change' && has(x) ? [{ x, label: `Infra ${short(e.evidence)}` }] : [] })} />
+                      infrastructure={[
+                        ...events.flatMap(e => { const x = currentAxis === 'effective_ms' ? e.effective_ms : currentAxis === 'wall_ms' ? e.wall_ms : undefined; return e.kind === 'infrastructure_change' && has(x) ? [{ x, label: `Infra ${short(e.evidence)}`, tone: 'infra' as const }] : [] }),
+                        ...(s.transitions ?? []).flatMap(t => {
+                          const x = currentAxis === 'index' ? t.index : currentAxis === 'wall_ms' ? t.wall_ms : currentAxis === 'effective_ms' ? t.effective_ms : currentAxis === 'node_ms' ? t.node_ms : currentAxis === 'input_tokens' ? t.input_tokens : currentAxis === 'output_tokens' ? t.output_tokens : currentAxis === 'ledger_rmb' ? t.ledger_rmb : undefined
+                          return has(x) ? [{ x, label: t.label, tone: (t.kind === 'protocol_switch' ? 'protocol' : 'infra') as 'protocol' | 'infra' }] : []
+                        }),
+                      ]} />
                     <CurveLegend />
                     <Tracks rows={events} data={chartData} axis={currentAxis} onClick={view} />
                     {s.points.length > 1 && (

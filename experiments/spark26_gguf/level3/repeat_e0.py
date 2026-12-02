@@ -18,9 +18,9 @@ from evolveengine.v3_level3_deploy import BF16_WORKBUDDY_64K_V3, stage_deploymen
 from evolveengine.v3_level3_evidence import file_sha256, validate_evidence
 from evolveengine.v3_level3_scoring import (
     CALIBRATION_PAIRS_V3, GUARDRAIL_KEYS, GUARDRAIL_KEYS_V3, WORKBUDDY_V2_PRIMARY_SCENES, WORKBUDDY_V2_REPLAY_SCENES,
-    WORKBUDDY_V2_WEIGHTS, WORKBUDDY_V3_1_VERSION, WORKBUDDY_V3_VERSION, WORKBUDDY_V3_VERSIONS, calibration_output_work,
-    guardrails_for, paired_w3_ttft, replay_agreement, w4_cold_e2e_metrics, workbuddy_v2_precision_target,
-    REPLAY_AUDIT_MARGIN,
+    WORKBUDDY_V2_WEIGHTS, WORKBUDDY_V3_1_PLUS_VERSIONS, WORKBUDDY_V3_1_VERSION, WORKBUDDY_V3_VERSION, WORKBUDDY_V3_VERSIONS,
+    calibration_output_work, guardrails_for, paired_w3_ttft, replay_agreement, w4_cold_e2e_metrics,
+    workbuddy_v2_precision_target, REPLAY_AUDIT_MARGIN,
 )
 
 SCHEMA = 'spark26-e0-repeatability-v1'
@@ -99,7 +99,7 @@ def draft(settings, registration_pin, pair_path, pair_pin, *, build_registration
 def summarize(pairs, *, scoring_version=None):
     wb_v2 = bool(pairs and set(pairs[0][0].get('scenes', {})) == set(WORKBUDDY_V2_REPLAY_SCENES))
     wb_v3 = wb_v2 and scoring_version in WORKBUDDY_V3_VERSIONS
-    wb_v3_1 = wb_v2 and scoring_version == WORKBUDDY_V3_1_VERSION
+    wb_v3_1 = wb_v2 and scoring_version in WORKBUDDY_V3_1_PLUS_VERSIONS
     allowed_counts = (CALIBRATION_PAIRS_V3, len(ORDER)) if wb_v3 else (len(ORDER),)
     require(len(pairs) in allowed_counts, 'incomplete timing repeats; no envelope')
     active_order = ORDER[:len(pairs)]
@@ -509,7 +509,7 @@ def recalibrate_archived(noise_dir, *, source_name='result.json', out_name='resu
     src_path = noise_dir / source_name
     src_sha = file_sha256(src_path)
     src = control_run.read_pinned(src_path, src_sha)
-    require(scoring_version == WORKBUDDY_V3_1_VERSION, 'offline recalibration supports workbuddy-agent-serving-v3.1')
+    require(scoring_version in WORKBUDDY_V3_1_PLUS_VERSIONS, 'offline recalibration supports workbuddy-agent-serving-v3.1/v3.2')
     updated_pairs = []
     for index, pair in enumerate(src['receipts'], 1):
         out_pair = []

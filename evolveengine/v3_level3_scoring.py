@@ -9,11 +9,14 @@ WORKBUDDY_VERSION = 'workbuddy-agent-serving-v1'
 WORKBUDDY_V2_VERSION = 'workbuddy-agent-serving-v2'
 WORKBUDDY_V3_VERSION = 'workbuddy-agent-serving-v3'
 WORKBUDDY_V3_1_VERSION = 'workbuddy-agent-serving-v3.1'
-WORKBUDDY_V3_VERSIONS = {WORKBUDDY_V3_VERSION, WORKBUDDY_V3_1_VERSION}
-WORKBUDDY_MULTI_VERSIONS = {WORKBUDDY_V2_VERSION, WORKBUDDY_V3_VERSION, WORKBUDDY_V3_1_VERSION}
-WORKBUDDY_VERSIONS = {WORKBUDDY_VERSION, WORKBUDDY_V2_VERSION, WORKBUDDY_V3_VERSION, WORKBUDDY_V3_1_VERSION}
-CHAT_VERSIONS = {CHAT_VERSION, WORKBUDDY_VERSION, WORKBUDDY_V2_VERSION, WORKBUDDY_V3_VERSION, WORKBUDDY_V3_1_VERSION}
-NATURAL_VERSIONS = {NATURAL_VERSION, CHAT_VERSION, WORKBUDDY_VERSION, WORKBUDDY_V2_VERSION, WORKBUDDY_V3_VERSION, WORKBUDDY_V3_1_VERSION}
+WORKBUDDY_V3_2_VERSION = 'workbuddy-agent-serving-v3.2'
+WORKBUDDY_V3_2_SCENE_FLOOR = 0.975
+WORKBUDDY_V3_1_PLUS_VERSIONS = {WORKBUDDY_V3_1_VERSION, WORKBUDDY_V3_2_VERSION}
+WORKBUDDY_V3_VERSIONS = {WORKBUDDY_V3_VERSION, WORKBUDDY_V3_1_VERSION, WORKBUDDY_V3_2_VERSION}
+WORKBUDDY_MULTI_VERSIONS = {WORKBUDDY_V2_VERSION, WORKBUDDY_V3_VERSION, WORKBUDDY_V3_1_VERSION, WORKBUDDY_V3_2_VERSION}
+WORKBUDDY_VERSIONS = {WORKBUDDY_VERSION, WORKBUDDY_V2_VERSION, WORKBUDDY_V3_VERSION, WORKBUDDY_V3_1_VERSION, WORKBUDDY_V3_2_VERSION}
+CHAT_VERSIONS = {CHAT_VERSION, WORKBUDDY_VERSION, WORKBUDDY_V2_VERSION, WORKBUDDY_V3_VERSION, WORKBUDDY_V3_1_VERSION, WORKBUDDY_V3_2_VERSION}
+NATURAL_VERSIONS = {NATURAL_VERSION, CHAT_VERSION, WORKBUDDY_VERSION, WORKBUDDY_V2_VERSION, WORKBUDDY_V3_VERSION, WORKBUDDY_V3_1_VERSION, WORKBUDDY_V3_2_VERSION}
 WEIGHTS = {'W1': 20, 'W2': 70, 'W3': 5, 'W4': 5}
 WORKBUDDY_WEIGHTS = {'W1': 15, 'W2': 20, 'W3': 30, 'W4': 35}
 WORKBUDDY_V2_WEIGHTS = {'W1': 10, 'W2': 15, 'W3': 25, 'W4_hot': 15, 'W4_cold': 15, 'W5': 20}
@@ -269,9 +272,16 @@ def natural_policy(calibration_sha256, workload_sha256, envelope, *, chat_corpus
         raise ValueError('invalid natural-EOS calibration envelope')
     if chosen in CHAT_VERSIONS and not chat_corpus:
         raise ValueError('chat scoring policy requires chat corpus')
+    scene_floors = (
+        {k: WORKBUDDY_V3_2_SCENE_FLOOR for k in w_table}
+        if chosen == WORKBUDDY_V3_2_VERSION
+        else {k: exp(-v) for k, v in envelope.items()}
+    )
     result = dict(policy(), version=chosen, weight_percent=dict(w_table), timing_mode='natural_eos',
                   timing_workload_sha256=workload_sha256, e0_calibration_sha256=calibration_sha256,
-                  scene_log_envelope=dict(envelope), scene_floors={k: exp(-v) for k, v in envelope.items()})
+                  scene_log_envelope=dict(envelope), scene_floors=scene_floors)
+    if chosen == WORKBUDDY_V3_2_VERSION:
+        result['scene_floor_mode'] = 'uniform_0.975'
     replay_keys = set(WORKBUDDY_V2_REPLAY_SCENES) if chosen in WORKBUDDY_MULTI_VERSIONS else set(WEIGHTS)
     if replay_floors is not None:
         if not chat_corpus or set(replay_floors) != replay_keys or not all(type(x) in (float,int) and 0<=x<=1 for x in replay_floors.values()):
@@ -300,7 +310,7 @@ def natural_policy(calibration_sha256, workload_sha256, envelope, *, chat_corpus
                 k: (min(CHUNK_P95_RELAXED_FLOOR, exp(-v)) if k == 'chunk_p95' else exp(-v))
                 for k, v in guardrail_envelope.items()
             }
-            if chosen == WORKBUDDY_V3_1_VERSION:
+            if chosen in WORKBUDDY_V3_1_PLUS_VERSIONS:
                 result['w4_cold_e2e_mode'] = 'per_request_normalized_2048'
                 result['w4_cold_e2e_target_tokens'] = W4_COLD_NORM_TARGET_TOKENS
         else:
@@ -392,9 +402,11 @@ def calibration_output_work(first, second, corpus, *, scoring_version=None):
     return compare_output_work(dict(arms['e0a'], chat_corpus_sha256=corpus), arms['e0b'], scoring_version=scoring_version)
 
 
-def summarize_build(jobs, engine, build, scoring=VERSION):
+def summarize_build(jobs, engine, build, scoring=VERSION, *, confirmation_policy=None):
     """Use every verified comparison of this build; keep diagnostics at any sample size."""
+    from . import v3_level3_policy as conf_policy
     registered = resolve_policy(scoring)
+    cpolicy = conf_policy.resolve_confirmation_policy(confirmation_policy)
     floors = registered['scene_floors']
     weights = registered['weight_percent']
     wb_multi = registered['version'] in WORKBUDDY_MULTI_VERSIONS
@@ -411,7 +423,15 @@ def summarize_build(jobs, engine, build, scoring=VERSION):
     precision_targets = registered.get('scene_precision_targets') or {}
     positions = {row['evidence']: index for index, row in enumerate(jobs) if 'evidence' in row}
     build_rows = [r for r in jobs if r.get('operation') == 'develop_build' and r.get('evidence') == build and r.get('engine') == engine]
-    cold_verified = bool(build_rows and (build_rows[0].get('data') or {}).get('build_mode') == 'independent_cold')
+    raw_mode = (build_rows[0].get('data') or {}).get('build_mode') if build_rows else None
+    build_cert = (build_rows[0].get('build_certification') if build_rows else None) or {}
+    cert_reuse = bool(
+        cpolicy['allow_runtime_reuse_certification']
+        and build_cert.get('certified') is True
+        and build_cert.get('kind') == 'certified_runtime_reuse'
+        and build_cert.get('policy') == cpolicy['version']
+    )
+    cold_verified = bool(raw_mode == 'independent_cold' or cert_reuse)
     pairs, guardrail_pairs, ids, inputs = [], [], set(), set()
     mismatch = False
     workload_drift = False
@@ -442,7 +462,7 @@ def summarize_build(jobs, engine, build, scoring=VERSION):
         pairs.append(ratios)
         if wb_multi:
             g_ratios = point.get('guardrail_ratios')
-            unobs = bool(point.get('w4_cold_e2e_unobservable')) and registered['version'] == WORKBUDDY_V3_1_VERSION
+            unobs = bool(point.get('w4_cold_e2e_unobservable')) and registered['version'] in WORKBUDDY_V3_1_PLUS_VERSIONS
             if (type(g_ratios) is not dict or set(g_ratios) != set(g_keys)
                     or not all(
                         (gk == 'w4_cold_e2e' and unobs and v is None)

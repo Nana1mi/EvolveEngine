@@ -57,13 +57,16 @@ def system_for(config):
         return SYSTEM
     _w = (config.get('registered_scoring') or {}).get('weight_percent') or business.weights_for(config.get('scoring'))
     is_wb_v3 = config.get('scoring') in business.WORKBUDDY_V3_VERSIONS
-    is_wb_v3_1 = config.get('scoring') == business.WORKBUDDY_V3_1_VERSION
+    is_wb_v3_1 = config.get('scoring') in business.WORKBUDDY_V3_1_PLUS_VERSIONS
     if is_wb_v3:
         _w4_e2e_desc = (
             "per-request normalized W4 cold E2E (ttft_ms + 2047 * tpot_ms, with raw E2E preserved as observational telemetry)"
             if is_wb_v3_1 else "W4 cold completion time"
         )
-        _ver_tag = "v3.1" if is_wb_v3_1 else "v3"
+        _ver_tag = (
+            "v3.2" if config.get('scoring') == business.WORKBUDDY_V3_2_VERSION
+            else ("v3.1" if is_wb_v3_1 else "v3")
+        )
         _scene_summary = (
             f"Optimize WorkBuddy agent serving ({_ver_tag}). The weighted geometric mean gives W1 single-request decode {_w['W1']}%, "
             f"W2 long-context cold TTFT {_w['W2']}%, W3 8-session hot-prefix P25 decode {_w['W3']}%, "
@@ -421,7 +424,7 @@ def load_frozen_e0_references(noise_ref, noise, *, expected_engine=None, scoring
         arms = {first['arm']: first, second['arm']: second}
         need(set(arms) == {'e0a', 'e0b'}, 'expected e0a and e0b in calibration pair')
         e0a_sum, e0b_sum = arms['e0a'], arms['e0b']
-        if scoring_version == business.WORKBUDDY_V3_1_VERSION:
+        if scoring_version in business.WORKBUDDY_V3_1_PLUS_VERSIONS:
             for arm_name, arm_sum in (('e0a', e0a_sum), ('e0b', e0b_sum)):
                 arm_doc = json.loads(pinned(dict(path=str(noise_dir / f'pair-{index}-{arm_name}.json'),
                                                  sha256=arm_sum['receipt']), cap=4 << 20))
@@ -610,7 +613,11 @@ def audit(approval, *, config_path=None):
     need(weight_policy is None or (weight_policy in weights.POLICIES and engineering and chat_mode),
          'weight observation mode is restricted to engineering chat exploration')
     if objective:
+        from evolveengine import v3_level3_policy as conf_policy
         need(decoded.get('scoring') in (business.NATURAL_VERSIONS | {business.VERSION}), 'missing registered TPOT business policy')
+        decoded['registered_confirmation_policy'] = conf_policy.resolve_confirmation_policy(decoded.get('confirmation_policy'))
+        if 'inherit_prior_evidence' in decoded:
+            need(type(decoded['inherit_prior_evidence']) is bool, 'inherit_prior_evidence must be boolean')
         guest = decoded.get('guest_resources')
         need(type(guest) is dict and set(guest) == {'cpus','memory_mib','tmp_mib','pids'} and
              all(type(v) is int and v > 0 for v in guest.values()) and
@@ -988,6 +995,8 @@ def execute(output, approval, archive, tokenizer, corpus_path, credential, *, co
           **({'weight_audit':config['weight_audit']} if config.get('weight_audit') else {}),
           holdout_review_sha256=holdout[1] if holdout else None, scope=plan['scope'],
           full_acceptance=holdout is not None, **({'business_scoring': business.resolve_policy(scoring)} if scoring else {}),
+          **({'confirmation_policy': config['registered_confirmation_policy']} if config.get('registered_confirmation_policy') else {}),
+          **({'inherit_prior_evidence': bool(config.get('inherit_prior_evidence'))} if 'inherit_prior_evidence' in config else {}),
           **({'frozen_e0_references': {str(k): asdict(v) for k, v in sorted(frozen_refs.items())}} if frozen_refs else {}),
           **({'protocol_change_notice_sha256': plan['protocol_change_notice']['sha256']} if protocol_notice is not None else {}),
           **({'seed_engine': seed.digest} if seed is not None else {})))
@@ -1071,6 +1080,8 @@ def execute(output, approval, archive, tokenizer, corpus_path, credential, *, co
                   bootstrap_measure=True, paired_timing=True, scoring=scoring, seed_engine=seed, resume=resume,
                   continuous=continuous, notify=notify if continuous else None, weight_audit=config.get('weight_audit'),
                   frozen_e0_references=frozen_refs, protocol_change_notice=protocol_notice,
+                  confirmation_policy=config.get('registered_confirmation_policy', config.get('confirmation_policy')),
+                  inherit_prior_evidence=bool(config.get('inherit_prior_evidence', False)),
                   trace_dir=launch_dir/'trace' if trace is not None else None,
                   current_run_id=launch_dir.name)
             phase = 'performance_trace'

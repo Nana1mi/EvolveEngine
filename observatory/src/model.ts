@@ -1,5 +1,5 @@
 export type Num = number | null | undefined
-export type RunInfo = { id: string; label: string; mode: 'archive' | 'controller' }
+export type RunInfo = { id: string; label: string; mode: 'archive' | 'controller'; is_lineage?: boolean; runs?: string[] }
 export type Source = 'verified' | 'host' | 'agent'
 
 export type QualityDetail = {
@@ -45,6 +45,47 @@ export type BuildSummary = {
   uncertain_scenes: string[]
 }
 
+export type ConfirmationPolicy = {
+  version: string
+  build_certification?: string
+  sampling_trigger?: string
+  replay_mode?: string
+}
+
+export type TransitionMarker = {
+  id: string
+  kind: 'protocol_switch' | 'run_handoff'
+  label: string
+  from_run: string
+  to_run: string
+  from_scoring?: string | null
+  to_scoring?: string | null
+  from_confirmation_policy?: string | null
+  to_confirmation_policy?: string | null
+  index?: Num
+  wall_ms?: Num
+  effective_ms?: Num
+  node_ms?: Num
+  input_tokens?: Num
+  output_tokens?: Num
+  ledger_rmb?: Num
+}
+
+export type RunBreakdownRow = {
+  id: string
+  status?: string | null
+  scoring_version?: string | null
+  confirmation_policy?: string | null
+  wall_ms?: Num
+  node_ms?: Num
+  input_tokens?: Num
+  output_tokens?: Num
+  requests?: Num
+  ledger_rmb?: Num
+  points_count: number
+  new_engines_count: number
+}
+
 export type Point = {
   id: string; engine: string; iteration: number; index: number; session?: Num; build?: string; pair?: Num;
   reference?: string; aggregate?: Num; aggregate_kind: 'weighted_score' | 'equal_scene_geomean';
@@ -55,11 +96,18 @@ export type Point = {
   reference_guardrails?: Record<string, Record<string, number>>;
   unfinished_count?: Num;
   provisional?: boolean; known_quality: boolean; quality?: string; origin?: 'operator_replay';
+  source_run?: string; recorded_scoring?: string | null; recorded_confirmation_policy?: string | null;
 }
 
 export type Snapshot = RunInfo & {
   revision: string; schema_version: number; status: string; stop_cause?: string; source_ref?: string;
   scoring?: ScoringPolicy | null;
+  confirmation_policy?: ConfirmationPolicy | null;
+  inherited_evidence?: Record<string, unknown> | null;
+  is_continuous_lineage?: boolean;
+  lineage_runs?: string[];
+  transitions?: TransitionMarker[];
+  run_breakdown?: RunBreakdownRow[];
   has_trace_content?: boolean;
   build_summaries?: BuildSummary[];
   points: Point[]; events: EventRow[]; versions: { id: string; iteration: number; parent?: string }[];
@@ -169,11 +217,14 @@ export const eventNames: Record<string, string> = {
   model_request: 'Model request', pi_tool: 'Pi tool invocation', research: 'Research action', harness_submit: 'Harness staged',
   harness_activate: 'Harness activation', session_harness_attached: 'Harness attached at launch',
   checkpoint_saved: 'Checkpoint saved', checkpoint_imported: 'Checkpoint imported', checkpoint_import_refused: 'Checkpoint import refused',
+  external_protocol_change_notice: 'Protocol change notice', protocol_transition: 'Protocol / policy switch',
+  inherited_evidence_imported: 'Prior evidence inherited', seed_candidate_inherited: 'Seed inherited (no retest)',
+  build_certified: 'Build certified (runtime reuse)', historical_best_recorded: 'Historical best milestone',
 }
 export const eventLabel = (e: EventRow) => eventNames[e.kind] ?? words(e.kind)
 
 export const isWorkBuddyV2 = (s?: Snapshot | null): boolean =>
-  s?.scoring?.version === 'workbuddy-agent-serving-v2' ||
+  Boolean(s?.scoring?.version?.startsWith('workbuddy-agent-serving-v') && s.scoring.version !== 'workbuddy-agent-serving-v1') ||
   Boolean(s?.points.some(p => 'W5' in p.ratios || 'W4_hot' in p.ratios || 'W5' in p.scenes))
 
 export const ratioKeysFor = (s?: Snapshot | null): string[] => {
@@ -190,6 +241,7 @@ export const guardrailLabels: Record<string, string> = {
   w4_cold_e2e: 'W4 冷请求完成时间',
   g64k_ttft: '64K 首 token 延迟',
   g64k_decode: '64K 解码速度',
+  chunk_p95: '流式分块 P95 延迟',
   p95_itl: 'P95 ITL 流畅度',
 }
 
