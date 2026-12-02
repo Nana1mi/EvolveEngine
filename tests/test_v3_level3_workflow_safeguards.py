@@ -485,6 +485,71 @@ class EventDrivenJobWaitAndDocsTests(unittest.TestCase):
             self.assertIn('vs_parent', env_facts['evaluation_tiers']['tier2_exploration'])
             self.assertIn('final_nomination', env_facts['evaluation_tiers']['tier3_confirmation'])
 
+    def test_finish_exploration_marks_worker_active_for_tool_watchdog(self):
+        with TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            contract = SourceContract({'python/sglang/ops/a.py': b'X = 1\n'})
+            e0 = contract.from_args({'files': {}})
+            eng = contract.from_args({'files': {'ee_runtime.json': '{"chunked-prefill-size": 2048}\n'}})
+            w = FakeWorker(contract, env_sha=ENV_A, measure_profiles={
+                eng.digest: ({'W1': 1.19, 'W2': 1.55, 'W3': 1.01, 'W4_hot': 1.04, 'W4_cold': 1.54, 'W5': 0.994}, {'g64k_ttft': 1.29}),
+            }, sampling_decisions={(eng.digest, 'final_nomination'): 'pass'})
+            orig_sampling = w.sampling
+            observed_active = []
+            stalled_results = []
+            holder = {}
+
+            def wrapped_sampling(engine, *a, **kw):
+                res = orig_sampling(engine, *a, **kw)
+                gw = holder.get('gateway')
+                if gw is not None:
+                    observed_active.append(gw.handler.worker_active())
+                    stalled_results.append(gw.stalled_tool(0))
+                return res
+
+            w.sampling = wrapped_sampling
+            runtime = dict(pi_version='1.0.0', pi_image='a' * 64, node_version='20.0.0',
+                           package_lock_sha='b' * 64, runner_sha='c' * 64, base_config_sha='d' * 64)
+            limits = MeteredLimits(None, None, None, None, 32768, 1 << 20)
+            reservations = {'develop_build': 10000, 'develop_quality': 10000, 'develop_measure': 10000}
+
+            def launcher(engine, current, prompt, gateway, *, seconds, draft):
+                holder['gateway'] = gateway
+                def call(op, args):
+                    code, _ctype, raw = gateway.dispatch(f'/rpc/{op}', json.dumps(args).encode('utf-8'), f'Bearer {gateway.token}')
+                    return code, json.loads(raw.decode('utf-8'))
+                code, _rej = call('submit_job', {'operation': 'finish_exploration', 'arguments': {'engine': eng.digest}})
+                self.assertEqual(code, 400)
+                call('candidate_submit', {'files': {'ee_runtime.json': '{"chunked-prefill-size": 2048}\n'}})
+                call('develop_build', {'engine': eng.digest})
+                call('develop_quality', {'engine': eng.digest})
+                call('confirm_performance', {'engine': eng.digest})
+                observed_active.clear()
+                stalled_results.clear()
+                code, fin = call('finish_exploration', {'engine': eng.digest})
+                self.assertEqual(code, 200)
+                self.assertEqual(fin['status'], 'proposal_then_continue')
+                (root / 'run-watchdog' / 'run' / 'pause-after-segment').write_text('pause\n', encoding='utf-8')
+                return dict(isolated_state_removed=True, socket_removed=True, unchanged_install=True,
+                            relay_settled=True, pi_reader_settled=True, timed_out=False, pi_exit=0, pi_errors=0,
+                            provider_rows=[], gateway_events=[])
+
+            (root / 'run-watchdog').mkdir(parents=True, exist_ok=True)
+            from test_v3_level3_v32_inheritance import FakeLease
+            explore(
+                root / 'run-watchdog' / 'run', contract, w, launcher, lambda *a, **kw: FakeLease(), runtime,
+                'Explore', limits, node_ms=None, calls=None, reservations=reservations,
+                bootstrap_measure=True, paired_timing=True, scoring=_policy(business.WORKBUDDY_V3_2_VERSION),
+                continuous=True, weight_audit='bf16-external-review-v1',
+                frozen_e0_references=_frozen_e0_refs(e0.digest),
+                confirmation_policy=conf_policy.CERTIFIED_OVERLAY_FINAL_SAMPLING_V1,
+                current_run_id='run-watchdog',
+            )
+            self.assertTrue(observed_active, 'expected final_nomination sampling calls inside finish_exploration')
+            self.assertTrue(all(observed_active), f'worker_active must be True during finish_exploration: {observed_active}')
+            self.assertEqual(stalled_results, [False] * len(stalled_results))
+            self.assertFalse(holder['gateway'].handler.worker_active())
+
 
 class CrossWorkerCertifiedBuildRestoreTests(unittest.TestCase):
     @staticmethod

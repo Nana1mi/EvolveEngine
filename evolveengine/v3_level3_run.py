@@ -1477,6 +1477,7 @@ class Run:
         background = None
         synchronous_worker = Event()
         worker_routes = OPS | {'develop_screen','develop_stress','confirm_performance','confirm_cold_build','diagnostic_submit'}
+        sync_worker_routes = worker_routes | {'finish_exploration'}
 
         def _public_job_view(job_row):
             return {k: v for k, v in job_row.items() if k not in {'lock', 'cond', 'cancel'}}
@@ -1549,7 +1550,7 @@ class Run:
                     background = None
                     raise
                 return 202, dict(job=active, operation=name, status='running')
-            if op in worker_routes:
+            if op in sync_worker_routes:
                 synchronous_worker.set()
             try:
                 return self._rpc(op, args, segment, parent)
