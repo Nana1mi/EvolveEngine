@@ -12,6 +12,7 @@ from time import monotonic, sleep
 from .journal import Journal
 from .v3_level3_artifacts import HarnessAssets, validate_artifact_query
 from .v3_harness import Lineage, Snapshot, canonical, digest
+from .v3_level3_history import HistoricalArchive, is_archive_eligible
 from .v3_level3_holdout import register_review
 from .v3_level3_lifecycle import Checkpoint, Lifecycle, QualifiedEngine, RECOVERABLE
 from .v3_level3_upload import Upload
@@ -23,6 +24,7 @@ from .v3_runner import Gateway, MAX_REPLY, RpcAudit, exception_details, need
 
 EMPTY = dict(prompts=[], skills=[], extensions=[], workflows=[], memory=[])
 OPS = frozenset({'develop_build', 'develop_quality', 'develop_measure', 'develop_profile', 'develop_diagnostic'})
+HISTORY_OPS = frozenset({'history_list', 'history_search', 'history_read', 'engine_diff', 'history_artifact_read'})
 CORE = OPS - {'develop_profile', 'develop_diagnostic'}
 SCENES = ('W1', 'W2', 'W3', 'W4')
 MODE = 'evolving_train'
@@ -45,8 +47,8 @@ def _digest(value):
     return type(value) is str and len(value) == 64 and all(ch in '0123456789abcdef' for ch in value)
 
 
-def compare_dev(reference, candidate, *, replay_floors=None):
-    """Ratio of verified W1–W4 scores. This is not a significance test."""
+def compare_dev(reference, candidate, *, replay_floors=None, scoring_version=None, require_candidate_replay=None):
+    """Ratio of verified W1–W4 (or WorkBuddy v2/v3) scores. This is not a significance test."""
     need(reference.operation == candidate.operation == 'develop_measure'
          and reference.status == candidate.status == 'observed', 'comparison requires measured evidence')
     pair_keys = {'measurement_inputs_sha256', 'measurement_pair'}
@@ -60,6 +62,11 @@ def compare_dev(reference, candidate, *, replay_floors=None):
     a, b = (r.data.get('scenes') for r in (reference, candidate))
     wb_v2 = (type(a) is dict and set(a) == set(business.WORKBUDDY_V2_REPLAY_SCENES)
              and type(b) is dict and set(b) == set(business.WORKBUDDY_V2_REPLAY_SCENES))
+    wb_v3 = wb_v2 and scoring_version in business.WORKBUDDY_V3_VERSIONS
+    wb_v3_1 = wb_v2 and scoring_version == business.WORKBUDDY_V3_1_VERSION
+    candidate_chunk_p95_ms = None
+    w4_cold_observational = None
+    w4_cold_e2e_unobservable = False
     if wb_v2:
         ratios = {}
         for scene in ('W1', 'W2', 'W3', 'W5'):
@@ -77,16 +84,58 @@ def compare_dev(reference, candidate, *, replay_floors=None):
         x_e2e, y_e2e = a['W4'].get('w4_cold_e2e_ms'), b['W4'].get('w4_cold_e2e_ms')
         x_gt, y_gt = a_g.get('ttft_ms'), b_g.get('ttft_ms')
         x_gd, y_gd = a_g.get('decode_tokens_per_s'), b_g.get('decode_tokens_per_s')
-        x_itl = max(a[s].get('p95_itl_ms', 0.0) for s in ('W3', 'W4', 'W5'))
-        y_itl = max(b[s].get('p95_itl_ms', 0.0) for s in ('W3', 'W4', 'W5'))
-        need(all(type(v) in (int, float) and isfinite(v) and v > 0 for v in (x_e2e, y_e2e, x_gt, y_gt, x_gd, y_gd, x_itl, y_itl)),
-             'invalid workbuddy v2 guardrail metrics')
-        guardrail_ratios = dict(
-            w4_cold_e2e=x_e2e / y_e2e,
-            g64k_ttft=x_gt / y_gt,
-            g64k_decode=y_gd / x_gd,
-            p95_itl=x_itl / y_itl,
-        )
+        if wb_v3:
+            x_chunk = max(a[s].get('chunk_p95_ms', 0.0) for s in ('W3', 'W4', 'W5'))
+            y_chunk = max(b[s].get('chunk_p95_ms', 0.0) for s in ('W3', 'W4', 'W5'))
+            need(all(type(v) in (int, float) and isfinite(v) and v > 0
+                     for v in (x_e2e, y_e2e, x_gt, y_gt, x_gd, y_gd, x_chunk, y_chunk)),
+                 'invalid workbuddy v3 guardrail metrics')
+            if wb_v3_1:
+                ref_cold = business.w4_cold_e2e_metrics(reference.data)
+                cand_cold = business.w4_cold_e2e_metrics(candidate.data)
+                need(ref_cold['valid'], 'reference E0 missing observable per-request W4 cold decode')
+                w4_cold_e2e_unobservable = not cand_cold['valid']
+                w4_e2e_ratio = (None if w4_cold_e2e_unobservable
+                                else ref_cold['w4_cold_normalized_e2e_ms'] / cand_cold['w4_cold_normalized_e2e_ms'])
+                w4_cold_observational = dict(
+                    formula=f'ttft_ms + ({business.W4_COLD_NORM_TARGET_TOKENS} - 1) * tpot_ms',
+                    aggregation='median_over_waves(max_over_cold_lanes)',
+                    target_tokens=business.W4_COLD_NORM_TARGET_TOKENS,
+                    e0_w4_cold_normalized_e2e_ms=ref_cold['w4_cold_normalized_e2e_ms'],
+                    candidate_w4_cold_normalized_e2e_ms=cand_cold['w4_cold_normalized_e2e_ms'],
+                    e0_w4_cold_e2e_raw_ms=x_e2e,
+                    candidate_w4_cold_e2e_raw_ms=y_e2e,
+                    w4_cold_e2e_raw_ratio=x_e2e / y_e2e,
+                    e0_w4_cold_tpot_ms=ref_cold['w4_cold_tpot_ms'],
+                    candidate_w4_cold_tpot_ms=cand_cold['w4_cold_tpot_ms'],
+                    candidate_w4_cold_output_tokens_median=cand_cold['w4_cold_output_tokens_median'],
+                    candidate_w4_cold_output_tokens_min=cand_cold['w4_cold_output_tokens_min'],
+                    candidate_w4_cold_output_tokens_max=cand_cold['w4_cold_output_tokens_max'],
+                    candidate_w4_cold_eos_counts=cand_cold['w4_cold_eos_counts'],
+                    candidate_w4_cold_unobservable_lanes=cand_cold['unobservable_lanes'],
+                    candidate_w4_cold_requests=cand_cold['w4_cold_requests'],
+                )
+            else:
+                w4_e2e_ratio = x_e2e / y_e2e
+            guardrail_ratios = dict(
+                w4_cold_e2e=w4_e2e_ratio,
+                g64k_ttft=x_gt / y_gt,
+                g64k_decode=y_gd / x_gd,
+                chunk_p95=x_chunk / y_chunk,
+            )
+            candidate_chunk_p95_ms = y_chunk
+        else:
+            x_itl = max(a[s].get('p95_itl_ms', 0.0) for s in ('W3', 'W4', 'W5'))
+            y_itl = max(b[s].get('p95_itl_ms', 0.0) for s in ('W3', 'W4', 'W5'))
+            need(all(type(v) in (int, float) and isfinite(v) and v > 0
+                     for v in (x_e2e, y_e2e, x_gt, y_gt, x_gd, y_gd, x_itl, y_itl)),
+                 'invalid workbuddy v2 guardrail metrics')
+            guardrail_ratios = dict(
+                w4_cold_e2e=x_e2e / y_e2e,
+                g64k_ttft=x_gt / y_gt,
+                g64k_decode=y_gd / x_gd,
+                p95_itl=x_itl / y_itl,
+            )
         unfinished = sum(int(b[s].get('unfinished_count', 0)) for s in business.WORKBUDDY_V2_REPLAY_SCENES) + int(b_g.get('unfinished_count', 0))
     else:
         need(type(a) is dict and type(b) is dict and set(a) == set(b) == set(SCENES),
@@ -109,14 +158,26 @@ def compare_dev(reference, candidate, *, replay_floors=None):
     if guardrail_ratios is not None:
         result['guardrail_ratios'] = guardrail_ratios
         result['unfinished_count'] = unfinished
+    if candidate_chunk_p95_ms is not None:
+        result['candidate_chunk_p95_ms'] = candidate_chunk_p95_ms
+    if w4_cold_observational is not None:
+        result['w4_cold_observational'] = w4_cold_observational
+    if w4_cold_e2e_unobservable:
+        result['w4_cold_e2e_unobservable'] = True
     if reference.data.get('timing_mode') == 'natural_eos':
+        from .v3_level3_evidence import BOUND_REPLAY
         expected_replay = set(business.WORKBUDDY_V2_REPLAY_SCENES) if wb_v2 else set(business.WEIGHTS)
-        for arm in (reference, candidate):
+        if require_candidate_replay is None:
+            require_candidate_replay = scoring_version not in business.WORKBUDDY_V3_VERSIONS
+        for is_cand, arm in ((False, reference), (True, candidate)):
             proof = arm.data.get('output_authentication', {})
-            from .v3_level3_evidence import BOUND_REPLAY
             method = arm.data.get('replay_protocol', 'independent_same_engine_replay')
-            need(method in ('independent_same_engine_replay', BOUND_REPLAY) and proof.get('method') == method and proof.get('status') == 'verified'
-                 and _digest(proof.get('replay_receipt')), 'missing independent timing-output replay')
+            need(method in ('independent_same_engine_replay', BOUND_REPLAY) and proof.get('method') == method,
+                 'missing timing-output authentication method')
+            if is_cand and not require_candidate_replay and proof.get('status') == 'deferred_to_confirmation':
+                continue
+            need(proof.get('status') == 'verified' and _digest(proof.get('replay_receipt')),
+                 'missing independent timing-output replay')
             if method == BOUND_REPLAY:
                 detail = proof.get('agreement', {})
                 need(type(detail) is dict and set(detail) == expected_replay, 'missing bound replay coverage')
@@ -125,14 +186,77 @@ def compare_dev(reference, candidate, *, replay_floors=None):
                          0 <= d['exact'] <= d['requests'] == len(arm.data['timed_request_outputs'][scene]) and
                          0 <= d['same_positions'] <= d['positions'] and d['positions'] >= d['requests'] > 0 and
                          d.get('rate') == d['same_positions']/d['positions'], 'invalid replay agreement accounting')
-        if replay_floors is not None:
+        cand_verified = (candidate.data.get('output_authentication') or {}).get('status') == 'verified'
+        if wb_v3:
+            result['candidate_replay_verified'] = cand_verified
+        if replay_floors is not None and cand_verified:
             rates={s:d['rate'] for s,d in candidate.data['output_authentication']['agreement'].items()}
             result['replay_audit']=dict(floors=replay_floors,rates=rates,below=[s for s in rates if rates[s]<replay_floors[s]],
                                          scoring_effect='none')
-        result['output_work'] = business.compare_output_work(reference.data, candidate.data)
+        result['output_work'] = business.compare_output_work(reference.data, candidate.data, scoring_version=scoring_version)
     if w3 is not None:
         result['w3_paired_ttft'] = w3
     return result
+
+
+def _screen_estimate(reference, screen_result, weights):
+    """Non-scoring rate/TTFT comparison of a 1-wave fast screen against frozen E0."""
+    a = reference.data.get('scenes') or {}
+    b = screen_result.data.get('scenes') or {}
+    if set(a) != set(business.WORKBUDDY_V2_REPLAY_SCENES) or set(b) != set(business.WORKBUDDY_V2_REPLAY_SCENES):
+        return None
+    ratios = {}
+    for scene in ('W1', 'W2', 'W3', 'W5'):
+        x, y = a[scene].get('dev_score'), b[scene].get('dev_score')
+        if not all(type(v) in (int, float) and isfinite(v) and v > 0 for v in (x, y)):
+            return None
+        ratios[scene] = y / x
+    x_hot, y_hot = a['W4'].get('w4_hot_decode_tps'), b['W4'].get('w4_hot_decode_tps')
+    x_cold, y_cold = a['W4'].get('w4_cold_ttft_ms'), b['W4'].get('w4_cold_ttft_ms')
+    w1_reqs = [r for r in (reference.data.get('concurrent_requests') or ()) if r.get('wave') == 1]
+    if len(w1_reqs) == 8 and all(type(w1_reqs[j].get('ttft_ms')) in (int, float) for j in (6, 7)):
+        x_cold = 0.5 * (w1_reqs[6]['ttft_ms'] + w1_reqs[7]['ttft_ms'])
+        w1_hot_tpots = sorted(r['tpot_ms'] for r in w1_reqs[:6] if type(r.get('tpot_ms')) in (int, float) and r['tpot_ms'] > 0)
+        if len(w1_hot_tpots) == 6:
+            x_hot = 1000.0 / w1_hot_tpots[-2]
+    if not all(type(v) in (int, float) and isfinite(v) and v > 0 for v in (x_hot, y_hot, x_cold, y_cold)):
+        return None
+    ratios['W4_hot'] = y_hot / x_hot
+    ratios['W4_cold'] = x_cold / y_cold
+    a_g = (reference.data.get('guardrails') or {}).get('G64K') or {}
+    b_g = (screen_result.data.get('guardrails') or {}).get('G64K') or {}
+    x_gt, y_gt = a_g.get('ttft_ms'), b_g.get('ttft_ms')
+    x_gd, y_gd = a_g.get('decode_tokens_per_s'), b_g.get('decode_tokens_per_s')
+    x_chunk = max(a[s].get('chunk_p95_ms', 0.0) for s in ('W3', 'W4', 'W5'))
+    y_chunk = max(b[s].get('chunk_p95_ms', 0.0) for s in ('W3', 'W4', 'W5'))
+    unfinished = (sum(int(b[s].get('unfinished_count', 0)) for s in business.WORKBUDDY_V2_REPLAY_SCENES)
+                  + int(b_g.get('unfinished_count', 0)))
+    est_guardrails = dict(unfinished_count=unfinished, candidate_chunk_p95_ms=y_chunk,
+                          w4_cold_e2e_ms_at_screen_cap=b['W4'].get('w4_cold_e2e_ms'))
+    try:
+        ref_w1 = dict(reference.data, concurrent_requests=w1_reqs) if len(w1_reqs) == 8 else reference.data
+        ref_cold = business.w4_cold_e2e_metrics(ref_w1)
+        cand_cold = business.w4_cold_e2e_metrics(screen_result.data)
+        est_guardrails['w4_cold_normalized_e2e_ms'] = cand_cold['w4_cold_normalized_e2e_ms']
+        est_guardrails['w4_cold_tpot_ms'] = cand_cold['w4_cold_tpot_ms']
+        est_guardrails['w4_cold_output_tokens_median'] = cand_cold['w4_cold_output_tokens_median']
+        est_guardrails['w4_cold_eos_counts'] = cand_cold['w4_cold_eos_counts']
+        if ref_cold['valid'] and cand_cold['valid']:
+            est_guardrails['w4_cold_e2e'] = (
+                ref_cold['w4_cold_normalized_e2e_ms'] / cand_cold['w4_cold_normalized_e2e_ms']
+            )
+    except ValueError:
+        pass
+    if all(type(v) in (int, float) and isfinite(v) and v > 0 for v in (x_gt, y_gt, x_gd, y_gd, x_chunk, y_chunk)):
+        est_guardrails.update(g64k_ttft=x_gt / y_gt, g64k_decode=y_gd / x_gd, chunk_p95=x_chunk / y_chunk)
+    return dict(
+        reference=reference.evidence,
+        non_scoring=True,
+        estimated_scene_ratios=ratios,
+        estimated_weighted_score=business.weighted_score(ratios, weights),
+        estimated_guardrails=est_guardrails,
+        note='1-wave capped fast screen vs frozen E0 pair 1; use develop_measure for full B+ provisional score',
+    )
 
 
 class Run:
@@ -141,8 +265,13 @@ class Run:
     The worker callable runs one frozen operation and exposes verify(result); the latter
     must revalidate saved artifacts, not just validate the Python receipt's shape.
     """
+    frozen_e0_references = {}
+    protocol_change_notice = None
+
     def __init__(self, journal, contract, lineage, worker, deadline, *, node_ms, calls, reservations, research=None,
-                 require_measurement=False, paired_timing=False, scoring=None, continuous=False, notify=None, weight_audit=None):
+                 require_measurement=False, paired_timing=False, scoring=None, continuous=False, notify=None,
+                 weight_audit=None, frozen_e0_references=None, protocol_change_notice=None,
+                 history_roots=None, current_trace_dir=None, current_run_id='current'):
         need(CORE <= reservations.keys() <= OPS and all(type(v) is int and v > 0 for v in reservations.values()),
              'worker reservations must cover build, quality and measurement')
         self.reference = None
@@ -151,6 +280,21 @@ class Run:
         self.scoring = self.score_policy['version'] if self.score_policy else None
         need(weight_audit is None or weight_audit in weights.POLICIES and scoring, 'invalid engineering weight audit')
         self.weight_audit = weight_audit
+        self.protocol_change_notice = protocol_change_notice
+        self.frozen_e0_references = {}
+        if frozen_e0_references is not None:
+            need(type(frozen_e0_references) is dict and bool(frozen_e0_references),
+                 'frozen_e0_references must be a non-empty pair-indexed mapping')
+            for raw_k, ref_wr in frozen_e0_references.items():
+                p_idx = int(raw_k) if type(raw_k) in (int, str) and str(raw_k).isdigit() else -1
+                need(p_idx >= 1 and type(ref_wr) is WorkerResult
+                     and ref_wr.operation == 'develop_measure' and ref_wr.status == 'observed'
+                     and _digest(ref_wr.evidence) and ref_wr.data.get('measurement_pair') == p_idx
+                     and _digest(ref_wr.data.get('measurement_inputs_sha256'))
+                     and (ref_wr.data.get('output_authentication') or {}).get('status') == 'verified',
+                     'invalid frozen E0 reference receipt')
+                self.frozen_e0_references[p_idx] = ref_wr
+            need(1 in self.frozen_e0_references, 'frozen_e0_references must include pair 1')
         self.audit_source_cache = {}
         self.sample_screens = {}
         self.tiered_sampling = bool((self.score_policy or {}).get('replay_audit_floors'))
@@ -171,6 +315,8 @@ class Run:
         self.research = research
         self.deadline, self.left, self.calls, self.reservations = deadline, node_ms, calls, reservations
         self.engines, self.qualified, self.parents = {}, {}, {}
+        self.engine_order = []
+        self.latest_submitted_engine = None
         self.qualified_builds = {}
         self.receipts, self.builds, self.facts, self.drafts = {}, {}, {}, {}
         self.jobs, self.events = [], []
@@ -179,6 +325,14 @@ class Run:
         self.rpc_unsettled = False
         self.lifecycle = Lifecycle(journal, verify_artifact=self._artifact, verify_quality=self._quality,
                                    verify_measure=self._measure, verify_wip=self._wip, max_recoveries=None if deadline is None else 1)
+        self.history = HistoricalArchive(
+            contract=contract,
+            current_run_state=self,
+            current_run_id=current_run_id or 'current',
+            current_trace_dir=current_trace_dir,
+            prior_run_roots=history_roots or (),
+            current_scoring_policy=self.score_policy,
+        )
 
     def _event(self, op, **data):
         with self._record_lock:
@@ -232,7 +386,21 @@ class Run:
     def _wip(self, reference, parent):
         return reference in self.drafts and self.drafts[reference][0] == parent
 
+    def _has_ancestor(self, candidate_id, ancestor_id):
+        if candidate_id == ancestor_id or candidate_id not in self.engines:
+            return False
+        frontier = set(self.parents.get(candidate_id, ())) - {None}
+        seen = {candidate_id}
+        while frontier:
+            if ancestor_id in frontier:
+                return True
+            seen.update(frontier)
+            frontier = set().union(*(self.parents.get(node, ()) for node in frontier)) - {None} - seen
+        return False
+
     def add_engine(self, engine, parent=None):
+        if engine.digest not in self.engines:
+            self.engine_order.append(engine.digest)
         self.engines[engine.digest] = engine
         self.parents.setdefault(engine.digest, set()).add(parent)
         with self._record_lock:
@@ -246,12 +414,14 @@ class Run:
                 (self.deadline is None or (self.deadline-monotonic())*1000 >= cap * count))
 
     def develop(self, op, engine, *, diagnostic_source=None, timing_pair=None, reference=None, independent=False,
-                profile_workload=None, stress=False, sample=None, sample_build=None):
+                profile_workload=None, stress=False, sample=None, sample_build=None, verify_replay=True, screen=False):
         need(op in self.reservations, 'operation not available in this run')
         need((op == 'develop_diagnostic') == (type(diagnostic_source) is str),
              'diagnostic source is required only for a diagnostic run')
         need((op == 'develop_profile') == (type(profile_workload) is dict), 'profiling requires a workload')
         need((timing_pair is not None) == (self.paired_timing and op == 'develop_measure'), 'invalid timing pair request')
+        need(not screen or (op == 'develop_measure' and timing_pair is not None and not stress and not verify_replay),
+             'invalid screen request')
         cap = self.reservations[op]
         need(not self.worker_invalid and self._can_dispatch(cap), 'worker lease unavailable')
         build = self.builds.get(engine.digest)
@@ -275,6 +445,12 @@ class Run:
         qualified = self.qualified.get(engine.digest)
         need(op != 'develop_measure' or stress or qualified is not None and qualified.build == build.evidence,
              'scoring requires quality acceptance for the loaded build')
+        if op == 'develop_build' and (getattr(engine, 'assets', None) or getattr(engine, 'python_deps', ())):
+            need(self.assets is not None, 'controlled candidate assets require interactive exploration')
+            from .v3_level3_assets import validate_candidate_bindings
+            bindings = validate_candidate_bindings(self.assets.root, engine)
+        else:
+            bindings = ()
         if self.left is not None:
             self.left -= cap
             self.calls -= 1
@@ -284,9 +460,38 @@ class Run:
         if sample is not None: row['sampling_challenge']=sample
         if stress:
             row['fixed_output_stress'] = True
+        if screen:
+            row['screen_mode'] = True
+        elif timing_pair is not None and not verify_replay:
+            row['verify_replay'] = False
         self.jobs.append(row)
         self._event('worker_reserved', **{k:v for k,v in row.items() if k != 'operation'}, worker_operation=op)
         try:
+            if bindings:
+                sync_fn = getattr(self.worker, 'sync_asset_blob', None)
+                if callable(sync_fn):
+                    for sha, sidecar in bindings:
+                        sync_fn(sha, self.assets.root / sha, sidecar=sidecar)
+                elif getattr(self.worker, 'asset_store', None) is not None:
+                    from base64 import b64encode
+                    from .v3_level3_assets import SYNC_CHUNK_BYTES
+                    store = self.worker.asset_store
+                    for sha, sidecar in bindings:
+                        if store.has_blob(sha, need_sidecar=sidecar is not None):
+                            continue
+                        blob_path = self.assets.root / sha
+                        size = blob_path.stat().st_size
+                        if store.has_blob(sha) and sidecar is not None:
+                            store.put_chunk(sha, size, size, '', sidecar=sidecar)
+                            continue
+                        offset = 0
+                        with blob_path.open('rb') as stream:
+                            while offset < size:
+                                chunk = stream.read(SYNC_CHUNK_BYTES)
+                                next_off = offset + len(chunk)
+                                store.put_chunk(sha, size, offset, b64encode(chunk).decode('ascii'),
+                                                sidecar=sidecar if next_off == size else None)
+                                offset = next_off
             if sample is not None:
                 result=self.worker.sampling(engine,build,cap,sample)
                 need(result.data.get('challenge')==sample and result.status in ('sampled','insufficient_evidence'),'unbound milestone draw')
@@ -296,10 +501,16 @@ class Run:
                 result = diagnose(engine, build, diagnostic_source, cap)
             elif op == 'develop_profile':
                 result = self.worker.profile(engine, build, cap, profile_workload)
+            elif screen:
+                screen_fn = getattr(self.worker, 'screen', None)
+                need(callable(screen_fn), 'Worker has no registered fast screen lane')
+                result = screen_fn(engine, build, cap, timing_pair)
             elif stress:
                 result = self.worker.stress(engine, build, cap, timing_pair)
             elif timing_pair is not None:
-                result = self.worker.measure(engine, build, cap, timing_pair)
+                result = (self.worker.measure(engine, build, cap, timing_pair)
+                          if verify_replay
+                          else self.worker.measure(engine, build, cap, timing_pair, verify_replay=False))
             elif independent:
                 result = self.worker.independent_build(engine, cap)
             else:
@@ -310,7 +521,12 @@ class Run:
                  and self.worker.verify(result) is True, 'invalid or unverified worker result')
             if independent and result.status == 'built':
                 need(result.data.get('build_mode') == 'independent_cold', 'independent verification reused a build')
-            if timing_pair is not None and result.status == 'observed':
+            if screen:
+                need(result.status in ('completed_non_scoring', 'insufficient_evidence')
+                     and (result.status != 'completed_non_scoring'
+                          or (result.data.get('non_scoring') is True and result.data.get('screen_mode') is True)),
+                     'invalid fast screen verdict')
+            elif timing_pair is not None and result.status == 'observed':
                 need(result.data.get('measurement_pair') == timing_pair and
                      _digest(result.data.get('measurement_inputs_sha256')) and
                      _digest(result.data.get('timed_outputs_sha256')), 'missing frozen timing inputs or outputs')
@@ -357,16 +573,111 @@ class Run:
                 self.measurements.pop((engine.digest, result.build), None)
                 return dict(status='timed_output_mismatch', engine=engine.digest,
                             evidence=result.evidence, reference=reference.evidence)
-            comparison = compare_dev(comparison_base, result,replay_floors=(self.score_policy or {}).get('replay_audit_floors')) if comparison_base is not None else None
+            comparison = (compare_dev(comparison_base, result,
+                                      replay_floors=(self.score_policy or {}).get('replay_audit_floors'),
+                                      scoring_version=self.scoring)
+                          if comparison_base is not None else None)
             with self._record_lock:
                 self.lifecycle.record_measure(qualified, result.evidence)
             self.measurements[engine.digest, result.build] = result.evidence
             if comparison is not None:
                 row['performance'] = comparison
                 self._event('development_comparison', engine=engine.digest, **row['performance'])
+        if screen:
+            base = self.frozen_e0_references.get(timing_pair) or self.reference
+            est = (_screen_estimate(base, result, self.score_policy['weight_percent'])
+                   if base is not None and self.score_policy and result.status == 'completed_non_scoring'
+                   else None)
+            out = dict(asdict(result), scoring=False)
+            if est is not None:
+                row['screen_vs_frozen_e0'] = est
+                out['screen_vs_frozen_e0'] = est
+            return out
         return asdict(result) | ({'performance': row['performance']} if 'performance' in row else {})
 
+    def _frozen_job_rows(self):
+        return [dict(asdict(wr), frozen_e0=True) for _, wr in sorted(self.frozen_e0_references.items())]
+
+    def develop_screen(self, engine):
+        need(self.scoring in business.WORKBUDDY_MULTI_VERSIONS, 'fast screen requires WorkBuddy v2/v3 scoring')
+        return self.develop('develop_measure', engine, timing_pair=1, verify_replay=False, screen=True)
+
+    def _measure_against_frozen(self, engine, *, pair=None, verify_replay=False):
+        op = 'develop_measure'
+        cap = self.reservations[op]
+        build, qualified = self.builds.get(engine.digest), self.qualified.get(engine.digest)
+        need(build is not None and qualified is not None and qualified.build == build.evidence,
+             'scoring requires quality acceptance for the loaded build')
+        need(self._can_dispatch(cap, count=1), 'worker lease unavailable')
+        need(self.e0.digest in self.qualified, 'frozen reference has no verified quality')
+        used_pairs = {
+            r['data']['measurement_pair'] for r in self.jobs
+            if (r.get('engine'), r.get('build')) == (engine.digest, build.evidence)
+            and (r.get('performance') is not None or r.get('scoring_status') in {'timed_output_mismatch', 'output_replay_mismatch', 'workload_drift'})
+        }
+        if pair is None:
+            pair = next((p for p in sorted(self.frozen_e0_references) if p not in used_pairs), None)
+            need(pair is not None, 'all frozen E0 pairs already measured on this build; use confirm_performance')
+        else:
+            need(pair in self.frozen_e0_references and pair not in used_pairs,
+                 'requested frozen E0 pair unavailable or already measured on this build')
+        base = self.frozen_e0_references[pair]
+        observed = self.develop(op, engine, timing_pair=pair, verify_replay=verify_replay)
+        if observed['status'] != 'observed':
+            if observed['status'] == 'output_replay_mismatch':
+                self.jobs[-1]['scoring_status'] = 'output_replay_mismatch'
+                self._event('development_output_replay_mismatch', engine=engine.digest, candidate=observed['evidence'])
+                return dict(status='output_replay_mismatch', evidence=observed['evidence'])
+            return dict(status='insufficient_evidence', evidence=observed['evidence'])
+        candidate = self.jobs[-1]
+        trial = self.receipts[candidate['evidence']]
+        if base.data['measurement_inputs_sha256'] != trial.data['measurement_inputs_sha256']:
+            self.worker_invalid = True
+            self._event('development_timing_input_mismatch', engine=engine.digest,
+                        reference=base.evidence, candidate=trial.evidence)
+            raise RuntimeError('Worker compared different timing requests')
+        comparison = compare_dev(
+            base, trial,
+            replay_floors=(self.score_policy or {}).get('replay_audit_floors'),
+            scoring_version=self.scoring,
+            require_candidate_replay=verify_replay,
+        )
+        if self.scoring in business.NATURAL_VERSIONS:
+            if not all(scene['comparable'] for scene in comparison['output_work'].values()):
+                candidate['scoring_status'] = 'workload_drift'
+                self._event('development_workload_drift', engine=engine.digest, candidate=trial.evidence,
+                            reference=base.evidence, output_work=comparison['output_work'])
+                return dict(status='workload_drift', evidence=trial.evidence, output_work=comparison['output_work'])
+        comparison.update(
+            scoring_version=self.scoring,
+            weighted_score=business.weighted_score(comparison['scene_ratios'], self.score_policy['weight_percent']),
+        )
+        if self.scoring in business.WORKBUDDY_VERSIONS:
+            sla = business.workbuddy_sla_summary(trial.data.get('scenes') or {}, trial.data.get('guardrails'))
+            if sla:
+                comparison['workbuddy_sla'] = sla
+        if self.weight_audit:
+            comparison['gain_status'] = weights.PROVISIONAL
+        candidate['performance'] = comparison
+        with self._record_lock:
+            self.lifecycle.record_measure(qualified, trial.evidence)
+        self.measurements[engine.digest, trial.build] = trial.evidence
+        self._event('development_comparison', engine=engine.digest, **comparison)
+        if self.weight_audit:
+            record = self.historical_best()
+            if record and record['weighted_score'] > self.audited_best_scores.get((record['engine'], record['build']), float('-inf')):
+                self.audit_candidate('historical_best', self.qualified_builds[record['engine'], record['build']],
+                                     score=record['weighted_score'])
+                self.audited_best_scores[record['engine'], record['build']] = record['weighted_score']
+        best = self.business_best()
+        if best != self.recorded_best:
+            self._event('business_best_updated', best=best)
+            self.recorded_best = best
+        return dict(**asdict(trial), performance=comparison, qualification=self.business_summary(engine.digest))
+
     def measure_pair(self, engine):
+        if self.scoring and self.frozen_e0_references:
+            return self._measure_against_frozen(engine, pair=None, verify_replay=False)
         op = 'develop_measure'
         cap = self.reservations[op]
         build, qualified = self.builds.get(engine.digest), self.qualified.get(engine.digest)
@@ -398,7 +709,9 @@ class Run:
                 self._event('development_timing_input_mismatch', engine=engine.digest,
                             reference=base.evidence, candidate=trial.evidence)
                 raise RuntimeError('Worker compared different timing requests')
-            comparison = compare_dev(base, trial,replay_floors=(self.score_policy or {}).get('replay_audit_floors'))
+            comparison = compare_dev(base, trial,
+                                     replay_floors=(self.score_policy or {}).get('replay_audit_floors'),
+                                     scoring_version=self.scoring)
             if self.scoring in business.NATURAL_VERSIONS:
                 if not all(scene['comparable'] for scene in comparison['output_work'].values()):
                     candidate['scoring_status'] = 'workload_drift'
@@ -444,6 +757,71 @@ class Run:
         summary = self.business_summary(engine.digest)
         if summary['status'] in CONFIRM_TERMINAL_STATUSES:
             return summary
+        if self.scoring and self.frozen_e0_references:
+            summary_jobs = [*self._frozen_job_rows(), *self.jobs]
+            prior_provisional = None
+            for r in reversed(self.jobs):
+                if (r.get('operation') == 'develop_build' and r.get('engine') == engine.digest
+                        and r.get('status') == 'built' and (r.get('data') or {}).get('build_mode') != 'independent_cold'):
+                    s_inc = business.summarize_build(summary_jobs, engine.digest, r['evidence'], self.score_policy)
+                    if s_inc.get('weighted_score') is not None:
+                        prior_provisional = s_inc['weighted_score']
+                        break
+            build = self.builds.get(engine.digest)
+            need(build is not None, 'candidate must be built before confirmation')
+            if (build.data or {}).get('build_mode') != 'independent_cold':
+                if cancelled is not None and cancelled.is_set():
+                    return self.business_summary(engine.digest)
+                cold = self.develop('develop_build', engine, independent=True)
+                if cold['status'] != 'built':
+                    return dict(self.business_summary(engine.digest), status='cold_build_failed', cold_build=cold)
+                build = self.builds[engine.digest]
+            qualified = self.qualified.get(engine.digest)
+            if qualified is None or qualified.build != build.evidence:
+                if cancelled is not None and cancelled.is_set():
+                    return self.business_summary(engine.digest)
+                qual = self.develop('develop_quality', engine)
+                if qual['status'] != 'valid':
+                    return dict(self.business_summary(engine.digest), status='cold_quality_failed', cold_quality=qual)
+            all_frozen_pairs = sorted(self.frozen_e0_references)
+            target_pairs = all_frozen_pairs[:business.CONFIRM_PAIRS_V3]
+            for p in target_pairs:
+                if cancelled is not None and cancelled.is_set():
+                    break
+                cur_rows = [
+                    r for r in self.jobs
+                    if (r.get('engine'), r.get('build')) == (engine.digest, build.evidence) and r.get('performance') is not None
+                ]
+                done_pairs = {r['data']['measurement_pair'] for r in cur_rows}
+                has_replay = any(((r.get('data') or {}).get('output_authentication') or {}).get('status') == 'verified'
+                                 for r in cur_rows)
+                if p in done_pairs:
+                    continue
+                do_replay = (not has_replay) and (p == target_pairs[-1])
+                response = self._measure_against_frozen(engine, pair=p, verify_replay=do_replay)
+                if response['status'] != 'observed':
+                    break
+            summary = self.business_summary(engine.digest)
+            if summary['status'] in ('needs_authenticity_replay', 'inconclusive') and (cancelled is None or not cancelled.is_set()):
+                cur_rows = [
+                    r for r in self.jobs
+                    if (r.get('engine'), r.get('build')) == (engine.digest, build.evidence) and r.get('performance') is not None
+                ]
+                done_pairs = {r['data']['measurement_pair'] for r in cur_rows}
+                extra = [p for p in all_frozen_pairs if p not in done_pairs]
+                if extra:
+                    need_rep = summary.get('verified_replays', 0) < 1
+                    self._measure_against_frozen(engine, pair=extra[0], verify_replay=need_rep)
+                    summary = self.business_summary(engine.digest)
+            if prior_provisional is not None and summary.get('weighted_score') is not None:
+                ratio_vs_inc = summary['weighted_score'] / prior_provisional
+                self._event('confirm_cold_consistency', engine=engine.digest, build=build.evidence,
+                            incremental_provisional_score=prior_provisional,
+                            cold_confirmed_score=summary['weighted_score'],
+                            cold_over_incremental=ratio_vs_inc)
+                summary = dict(summary, incremental_provisional_score=prior_provisional,
+                               cold_over_incremental=ratio_vs_inc)
+            return summary
         count = max(0, business.MIN_PAIRS - summary['pairs'])
         if count == 0:
             count = 1 if summary['pairs'] % 2 else 2
@@ -459,7 +837,8 @@ class Run:
         if not self.scoring:
             return None
         build = self.builds.get(engine)
-        summary=business.summarize_build(self.jobs, engine, build.evidence if build else '',
+        summary_jobs = [*self._frozen_job_rows(), *self.jobs] if self.frozen_e0_references else self.jobs
+        summary=business.summarize_build(summary_jobs, engine, build.evidence if build else '',
                                          self.score_policy if self.scoring in business.NATURAL_VERSIONS else self.scoring)
         if self.weight_audit:
             summary['gain_status']=weights.PROVISIONAL
@@ -539,9 +918,10 @@ class Run:
         if not self.scoring:
             return None
         eligible = []
+        summary_jobs = [*self._frozen_job_rows(), *self.jobs] if self.frozen_e0_references else self.jobs
         for (engine, build), quality in self.qualified_builds.items():
             if self.weight_rejected(engine,build) or self.sampling_rejected(engine): continue
-            summary = business.summarize_build(self.jobs, engine, build, self.score_policy
+            summary = business.summarize_build(summary_jobs, engine, build, self.score_policy
                                                if self.scoring in business.NATURAL_VERSIONS else self.scoring)
             if summary['eligible_for_delivery']:
                 eligible.append((summary['weighted_score'], engine, build, quality.quality))
@@ -558,7 +938,8 @@ class Run:
     def checkpoint(self, engine, wip=None):
         need(engine in self.qualified, 'checkpoint requires quality-approved Engine')
         if wip is not None:
-            need(wip in self.engines and engine in self.parents[wip], 'draft must be submitted against the checkpoint Engine')
+            need(wip in self.engines and self._has_ancestor(wip, engine),
+                 'draft must be submitted against the checkpoint Engine')
             draft = dict(base=engine, candidate=wip)
             ref = self.journal.put('level3_wip', draft)
             self.drafts[ref] = engine, wip
@@ -588,23 +969,75 @@ class Run:
     def continuation_checkpoint(self, fallback):
         state = self.lifecycle.load(self.segment_checkpoint or fallback)
         wip = self.drafts[state.wip][1] if state.wip else None
+        if wip is None and self.latest_submitted_engine and self._has_ancestor(self.latest_submitted_engine, state.engine.engine):
+            wip = self.latest_submitted_engine
         return self.checkpoint(state.engine.engine, wip)
 
-    def _export_checkpoint(self, identity, state, facts):
+    def _recovery_checkpoint(self, base_cp_id, active_harness):
+        """Preserve all registered candidates, Harness drafts, and latest base-bound WIP without promoting unverified candidates."""
+        cp = self.lifecycle.load(base_cp_id)
+        base_engine_id = cp.engine.engine
+        cur_wip_engine = self.drafts[cp.wip][1] if cp.wip else None
+        new_wip_engine = cur_wip_engine
+        if (self.latest_submitted_engine is not None
+                and self.latest_submitted_engine != base_engine_id
+                and self._has_ancestor(self.latest_submitted_engine, base_engine_id)):
+            new_wip_engine = self.latest_submitted_engine
+        wip_ref = cp.wip
+        if new_wip_engine != cur_wip_engine and new_wip_engine is not None:
+            draft = dict(base=base_engine_id, candidate=new_wip_engine)
+            wip_ref = self.journal.put('level3_wip', draft)
+            self.drafts[wip_ref] = base_engine_id, new_wip_engine
+        research = self.research.page_refs() if self.continuous and isinstance(self.research, WebResearch) else cp.research
+        changed = (cp.harness != active_harness or wip_ref != cp.wip or tuple(research) != tuple(cp.research))
+        if changed:
+            next_cp = replace(cp, harness=active_harness, wip=wip_ref, research=research)
+            updated = self.lifecycle.save(next_cp)
+            if self.scoring:
+                self._export_checkpoint(updated, next_cp, self.facts[next_cp.trusted_facts], overwrite=True)
+            self.audit_candidate('checkpoint', cp.engine, checkpoint=updated, wip=new_wip_engine, recovery=True)
+            self.latest_checkpoint = updated
+            return updated
+        if self.scoring:
+            self._export_checkpoint(base_cp_id, cp, self.facts[cp.trusted_facts], overwrite=True)
+        return base_cp_id
+
+    def _export_checkpoint(self, identity, state, facts, *, overwrite=False):
         """Portable resume input. The next Worker independently qualifies these source bytes."""
         folder = self.journal.path.parent / 'checkpoint-exports'
         folder.mkdir(exist_ok=True)
         path = folder / (identity + '.json')
         harness = self.lineage.get(state.harness)
+        e0_id = self.e0.digest if self.e0 is not None else None
+        registered_engines = [
+            dict(
+                engine=eid,
+                parents=sorted(p for p in self.parents.get(eid, ()) if p is not None),
+                args=self.contract.to_args(self.engines[eid]),
+            )
+            for eid in self.engine_order
+            if eid != e0_id and eid in self.engines
+        ]
+        harness_versions = []
+        for vid in self.lineage.catalogue():
+            snap = self.lineage.get(vid)
+            if snap.items:
+                harness_versions.append(dict(
+                    version=vid,
+                    files={k: v.decode('utf-8') for k, v in snap.items},
+                    load=snap.manifest['load'],
+                ))
         payload = dict(schema='level3-resume-checkpoint-v1', checkpoint=identity,
                        engine=self.contract.to_args(self.engines[state.engine.engine]),
                        engine_id=state.engine.engine,
                        harness=dict(files={k: v.decode('utf-8') for k, v in harness.items},
                                     load=harness.manifest['load']),
                        wip=self.contract.to_args(self.engines[self.drafts[state.wip][1]]) if state.wip else None,
+                       registered_engines=registered_engines,
+                       harness_versions=harness_versions,
                        asset_identities=sorted(self.assets.assets.files), research_identities=list(state.research),
                        recent_facts=facts[-16:])
-        if not path.exists():
+        if overwrite or not path.exists():
             temporary = path.with_suffix('.tmp')
             with temporary.open('wb') as out:
                 out.write(canonical(payload) + b'\n')
@@ -616,39 +1049,50 @@ class Run:
         pointer.replace(folder/'latest')
 
     def _preflight_background(self, operation, args):
-        fields = {'engine','scenes','windows','inputs'} if operation == 'develop_profile' else {'engine'}
+        fields = {'engine','scenes','windows','warm_waves','inputs','synthetic'} if operation == 'develop_profile' else {'engine'}
         need('engine' in args and args.keys() <= fields, f'{operation} requires an engine digest and supported arguments')
         identity = args['engine']
         need(type(identity) is str and identity in self.engines, 'unknown Engine digest')
         op = {'confirm_cold_build':'develop_build', 'confirm_performance':'develop_measure',
-              'develop_stress':'develop_measure'}.get(operation, operation)
+              'develop_stress':'develop_measure', 'develop_screen':'develop_measure'}.get(operation, operation)
         need(op in self.reservations, 'operation not available in this run')
         need(operation != 'develop_stress' or self.scoring in business.NATURAL_VERSIONS,
              'non-scoring stress is unavailable for this workload')
+        need(operation != 'develop_screen' or self.scoring in business.WORKBUDDY_MULTI_VERSIONS,
+             'fast screen is unavailable for this workload')
         build = self.builds.get(identity)
         need(op == 'develop_build' or build is not None, 'candidate must be built before this operation')
         if op == 'develop_measure' and operation != 'develop_stress':
             qualified = self.qualified.get(identity)
-            need(qualified is not None and qualified.build == build.evidence,
-                 'scoring requires quality acceptance for the loaded build')
+            if operation == 'confirm_performance' and self.frozen_e0_references:
+                need(qualified is not None, 'confirmation requires prior quality acceptance')
+            else:
+                need(qualified is not None and qualified.build == build.evidence,
+                     'scoring requires quality acceptance for the loaded build')
         if operation == 'confirm_cold_build':
             need(build is not None, 'candidate must be built before independent verification')
         if operation == 'develop_profile':
             scenes = args.get('scenes')
             windows = args.get('windows', 1)
+            warm_waves = args.get('warm_waves')
             need('scenes' not in args or type(scenes) is list and scenes and all(type(s) is str for s in scenes),
                  'profile scenes must be a nonempty list of scene names')
             need(type(windows) is int and windows >= 1, 'profile windows must be a positive integer')
+            need(warm_waves is None or (type(warm_waves) is int and 0 <= warm_waves <= 4),
+                 'profile warm_waves must be an integer between 0 and 4')
+            need(not ('inputs' in args and 'synthetic' in args), 'specify at most one of inputs or synthetic')
             need('inputs' not in args or type(args['inputs']) is dict, 'profile inputs must map scene names to waves')
+            need('synthetic' not in args or type(args['synthetic']) is dict, 'profile synthetic must be a descriptor object')
         if operation == 'develop_build' and self.paired_timing and identity == self.e0.digest and build is not None:
             return  # Reuse the already verified development reference build.
         if operation == 'confirm_cold_build' and (build.data.get('build_mode') == 'independent_cold'
-                                                  or not self.business_summary(identity)['eligible_for_delivery']):
+                                                  or (not self.frozen_e0_references
+                                                      and not self.business_summary(identity)['eligible_for_delivery'])):
             return  # Cached response or qualification refusal; no Worker dispatch.
         finite_lease = self.left is not None or self.calls is not None or self.deadline is not None
         if finite_lease and operation == 'confirm_performance' and self.business_summary(identity)['status'] in CONFIRM_TERMINAL_STATUSES:
             return
-        paired = self.paired_timing and operation in {'develop_measure','confirm_performance'}
+        paired = self.paired_timing and not self.frozen_e0_references and operation in {'develop_measure','confirm_performance'}
         need(self._can_dispatch(self.reservations[op], count=2 if paired else 1),
              'node, wall or call lease cannot cover both runs in the comparison' if paired else 'worker lease unavailable')
 
@@ -659,7 +1103,7 @@ class Run:
         active = None
         background = None
         synchronous_worker = Event()
-        worker_routes = OPS | {'develop_stress','confirm_performance','confirm_cold_build','diagnostic_submit'}
+        worker_routes = OPS | {'develop_screen','develop_stress','confirm_performance','confirm_cold_build','diagnostic_submit'}
 
         def execute(op, args):
             nonlocal active, background
@@ -680,7 +1124,7 @@ class Run:
                     return 200, cached
                 return 409, dict(status='worker_busy', job=active,
                                  error='uncached artifact reads share the Worker channel; retry after the active job settles')
-            if busy and op != 'candidate_submit':
+            if busy and op != 'candidate_submit' and op not in HISTORY_OPS:
                 return 409, dict(status='worker_busy', job=active)
             if op == 'submit_job' and self.scoring:
                 need(set(args) == {'operation','arguments'} and type(args['operation']) is str and args['operation'] in
@@ -797,6 +1241,16 @@ class Run:
                     response_sha256=digest(canonical(response)))
         return response
 
+    @staticmethod
+    def _host_asset_cache():
+        override = os.environ.get('EE_L3_HOST_ASSET_CACHE')
+        if override:
+            candidate = Path(override)
+            return candidate if candidate.is_dir() else None
+        from .v3_level3_assets import default_state_dir
+        candidate = default_state_dir() / 'host-asset-cache'
+        return candidate if candidate.is_dir() else None
+
     def _rpc(self, op, args, segment, parent, *, cancelled=None):
         if op == 'dependency_fetch':
             need(self.continuous and set(args) == {'name','version'}, 'pinned npm dependencies require objective mode')
@@ -804,6 +1258,52 @@ class Run:
             receipt = fetch(self.assets,**args)
             self._event('dependency_fetch', **receipt)
             return 200, receipt
+        if op == 'asset_fetch':
+            need(bool(self.scoring) and self.assets is not None and type(args) is dict and 'kind' in args,
+                 'controlled asset fetch requires interactive exploration and a kind')
+            from .v3_level3_assets import PROTECTED_PYPI_PACKAGES, fetch_huggingface, fetch_pypi
+            cache_dir = self._host_asset_cache()
+            kind = args['kind']
+            if kind == 'pypi':
+                need(set(args) == {'kind', 'name', 'version'}, 'pypi asset_fetch requires {kind, name, version}')
+                receipt = fetch_pypi(
+                    self.assets, args['name'], args['version'],
+                    preinstalled={pkg: 'installed' for pkg in PROTECTED_PYPI_PACKAGES},
+                    host_cache=cache_dir,
+                )
+            elif kind == 'huggingface':
+                need({'kind', 'repo'} <= set(args) <= {'kind', 'repo', 'revision', 'paths'},
+                     'huggingface asset_fetch requires {kind, repo, revision?, paths?}')
+                receipt = fetch_huggingface(
+                    self.assets, args['repo'], args.get('revision', 'main'), args.get('paths'),
+                    host_cache=cache_dir,
+                )
+            else:
+                raise ValueError('asset_fetch kind must be pypi or huggingface')
+            self._event('asset_fetch', asset_kind=receipt['kind'], identity=receipt['identity'],
+                        size=receipt.get('size') or receipt.get('total_bytes'))
+            return 200, receipt
+        if op == 'python_syntax_check':
+            need(type(args) is dict and set(args) in ({'engine'}, {'files'}),
+                 'python_syntax_check requires either {engine} or {files}')
+            if 'engine' in args:
+                cand = self.engines[args['engine']]
+                sources = {k: v.decode('utf-8', 'replace') for k, v in cand.edits if k.endswith('.py')}
+            else:
+                raw_files = args['files']
+                need(type(raw_files) is dict and 0 < len(raw_files) <= 64
+                     and all(type(k) is str and type(v) is str for k, v in raw_files.items()),
+                     'python_syntax_check files must map 1..64 paths to source strings')
+                need(sum(len(v.encode('utf-8')) for v in raw_files.values()) <= (4 << 20),
+                     'python_syntax_check payload exceeds 4 MiB')
+                sources = raw_files
+            errors = []
+            for rel_path, text in sorted(sources.items()):
+                try:
+                    compile(text, rel_path, 'exec')
+                except SyntaxError as exc:
+                    errors.append(dict(path=rel_path, line=exc.lineno, offset=exc.offset, message=exc.msg))
+            return 200, dict(ok=not errors, checked=len(sources), errors=errors)
         if op in {'harness_asset_put','harness_asset_read'}:
             need(self.assets is not None, 'assets require interactive exploration')
             if op == 'harness_asset_read':
@@ -821,23 +1321,49 @@ class Run:
             if build.data.get('build_mode') == 'independent_cold':
                 return 200, asdict(build)
             summary = self.business_summary(engine.digest)
-            if not summary['eligible_for_delivery']:
+            if self.frozen_e0_references:
+                if engine.digest not in self.qualified or summary['status'] in CONFIRM_TERMINAL_STATUSES - {'eligible'}:
+                    return 409, dict(status='business_qualification_required', qualification=summary)
+            elif not summary['eligible_for_delivery']:
                 return 409, dict(status='business_qualification_required', qualification=summary)
             return 200, self.develop('develop_build', engine, independent=True)
         if op == 'confirm_performance':
             need(self.scoring and set(args) == {'engine'}, 'confirmation requires an interactive candidate digest')
             return 200, self.confirm_performance(self.engines[args['engine']], cancelled)
+        if op == 'develop_screen':
+            need(self.scoring in business.WORKBUDDY_MULTI_VERSIONS and set(args) == {'engine'}, 'invalid fast screen request')
+            return 200, self.develop_screen(self.engines[args['engine']])
         if op == 'artifact_query':
             return 200, self._artifact_page(args)
+        if op in HISTORY_OPS:
+            handler_fn = {
+                'history_list': self.history.history_list,
+                'history_search': self.history.history_search,
+                'history_read': self.history.history_read,
+                'engine_diff': self.history.engine_diff,
+                'history_artifact_read': self.history.history_artifact_read,
+            }[op]
+            response = handler_fn(args)
+            self._event(op, request_sha256=digest(canonical(args)), response_sha256=digest(canonical(response)))
+            return 200, response
         if op == 'diagnostic_submit':
             diagnostic_max = 2 << 20 if self.scoring else 24 << 10
             need(set(args) == {'engine', 'source'} and type(args['engine']) is str
                  and type(args['source']) is str and 0 < len(args['source'].encode('utf-8')) <= diagnostic_max
                  and '\0' not in args['source'], 'diagnostic requires one built Engine and one bounded script')
+            try:
+                compile(args['source'].encode('utf-8'), '<diagnostic>', 'exec')
+            except SyntaxError as exc:
+                loc = f' line {exc.lineno}' if exc.lineno else ''
+                raise ValueError(f'diagnostic Python syntax error{loc}: {exc.msg}'[:240]) from None
+            except (ValueError, RecursionError):
+                raise ValueError('diagnostic is not a single valid Python source file') from None
             return 200, self.develop('develop_diagnostic', self.engines[args['engine']],
                                      diagnostic_source=args['source'])
         if op == 'develop_profile':
-            need({'engine'} <= args.keys() <= {'engine','scenes','windows','inputs'}, 'invalid profile request')
+            need({'engine'} <= args.keys() <= {'engine','scenes','windows','warm_waves','inputs','synthetic'},
+                 'invalid profile request')
+            need(not ('inputs' in args and 'synthetic' in args), 'specify at most one of inputs or synthetic')
             return 200, self.develop(op, self.engines[args['engine']],
                                      profile_workload={k:v for k,v in args.items() if k != 'engine'})
         if op == 'develop_stress':
@@ -858,15 +1384,22 @@ class Run:
             base = args.get('parent', parent)
             changes = {k:v for k,v in args.items() if k != 'parent'}
             candidate = self.contract.from_parent(self.engines[base], changes)
-            return 200, dict(engine=self.add_engine(candidate, base), parent=base)
+            if self.assets is not None and (candidate.assets or candidate.python_deps):
+                from .v3_level3_assets import validate_candidate_bindings
+                validate_candidate_bindings(self.assets.root, candidate)
+            cid = self.add_engine(candidate, base)
+            self.latest_submitted_engine = cid
+            return 200, dict(engine=cid, parent=base)
         if op == 'harness_submit':
             need(set(args) == {'files', 'load'} and type(args['files']) is dict
-                 and all(type(v) is str for v in args['files'].values()), 'invalid Harness upload')
+                 and all(type(v) is str for v in args['files'].values()),
+                 'invalid Harness upload: expected {paths:[relative files under /scratch/harness/{prompts,skills,extensions,workflows,memory,deps}/], load:{prompts,skills,extensions,workflows,memory}}')
             version = self.lineage.submit(MODE, {k:v.encode() for k,v in args['files'].items()}, args['load'])
             self._event(op, version=version)
             return 200, dict(version=version)
         if op == 'harness_activate':
-            need(set(args) == {'version', 'expected'}, 'activation requires an expected version')
+            need(set(args) == {'version', 'expected'},
+                 'harness_activate requires {version:<submitted sha256>, expected:<current active sha256 from harness_status or facts>}')
             row = self.lineage.activate(MODE, args['version'], args['expected'], actor='agent_rpc',
                                         request_id=f'level3-{segment}-{len(self.events)}')
             self._event(op, **row)
@@ -877,14 +1410,25 @@ class Run:
         if op == 'facts':
             need(not args, 'facts takes no arguments')
             if isinstance(self.research, WebResearch):
+                ops_guide = {
+                    'research_search': '{query, count? (1..50), cached?}',
+                    'research_fetch': '{url} (fetches public HTTP/HTTPS URL and returns page 1 directly)',
+                    'research_paper': '{arxiv_id, format?: "auto"|"tex"|"html"} (fetches arXiv TeX/HTML full text and returns page 1; paginate via research_read)',
+                    'research_read': '{identity, offset} (only call when next_offset is non-null)',
+                    'research_reuse': '{kind: original|technology_transfer|upstream_patch, paths, url?, revision?, license?, identity?}',
+                }
+                if self.assets is not None:
+                    ops_guide['research_repo'] = (
+                        '{repo: "owner/name", commit: "<40-hex-sha>", subpath?} '
+                        '(fetches public GitHub tree at exact commit, persists across segments, and stages under /scratch/refs/repos/<slug>)'
+                    )
+                    ops_guide['asset_fetch'] = (
+                        '{kind: "pypi", name, version} | {kind: "huggingface", repo, revision?, paths?} '
+                        '(fetches verified Linux aarch64/py3 wheel or non-executable HF bundle into content-addressed store)'
+                    )
                 research_guide = dict(
                     scope=WEB_SCOPE, live_web=True, cached_available=self.research.cache is not None,
-                    operations={
-                        'research_search': '{query, count? (1..50), cached?}',
-                        'research_fetch': '{url} (fetches public HTTP/HTTPS URL and returns page 1 directly)',
-                        'research_read': '{identity, offset} (only call when next_offset is non-null)',
-                        'research_reuse': '{kind: original|technology_transfer|upstream_patch, paths, url?, revision?, license?, identity?}',
-                    },
+                    operations=ops_guide,
                 )
             elif self.research is not None:
                 research_guide = dict(
@@ -896,10 +1440,68 @@ class Run:
                 )
             else:
                 research_guide = None
-            return 200, dict(**(dict(business_policy=self.score_policy, best_eligible=self.business_best(),
-                                    historical_best=self.historical_best(), latest_checkpoint=self.latest_checkpoint,
-                                    latest_proposal=self.stage_proposals[-1] if self.stage_proposals else None,
-                                    prior_run_facts=self.historical_facts) if self.scoring else {}),
+            scoring_extras = {}
+            if self.scoring:
+                scoring_extras = dict(
+                    business_policy=self.score_policy,
+                    best_eligible=self.business_best(),
+                    historical_best=self.historical_best(),
+                    latest_checkpoint=self.latest_checkpoint,
+                    latest_proposal=self.stage_proposals[-1] if self.stage_proposals else None,
+                    prior_run_facts=self.historical_facts,
+                    registered_candidates=[
+                        dict(
+                            engine=eid,
+                            parents=sorted(p for p in self.parents.get(eid, ()) if p is not None),
+                            built=eid in self.builds,
+                            qualified=eid in self.qualified,
+                        )
+                        for eid in self.engine_order[-64:]
+                    ],
+                    harness_versions=list(self.lineage.catalogue()),
+                    history_archive=self.history.summary(),
+                    **({'external_protocol_change_notice': self.protocol_change_notice}
+                       if self.protocol_change_notice is not None else {}),
+                )
+                if self.scoring in business.WORKBUDDY_V3_VERSIONS:
+                    scoring_extras['environment_facts'] = dict(
+                        hardware=dict(
+                            gpu='NVIDIA GB10 (Blackwell SM12.1 / sm_121a)',
+                            memory='128 GiB unified LPDDR5X',
+                            arch='aarch64 (Linux glibc 2.39)',
+                        ),
+                        runtime_container=dict(
+                            python='3.12.3 (cp312 / abi3 / py3)',
+                            pytorch='2.14.1+cu130',
+                            cuda='13.0',
+                            preinstalled_packages=[
+                                'torch', 'triton', 'flashinfer-python', 'sgl-kernel', 'transformers',
+                                'safetensors', 'einops', 'numpy', 'scipy', 'cupy', 'numba', 'tvm-ffi',
+                            ],
+                            mounts={
+                                '/ee-candidate': 'read-only candidate wheel overlay (first on PYTHONPATH)',
+                                '/ee-deps': 'optional read-only PyPI wheels from candidate python_deps (appended to PYTHONPATH)',
+                                '/ee-assets': 'optional read-only Hugging Face bundles at /ee-assets/<alias>',
+                                '/ee-jit': '8192 MiB rw,exec tmpfs for Triton, FlashInfer, TorchInductor, CUDA, and TVM-FFI caches',
+                                '/model': 'read-only Spark-X2.6-1.7B BF16 safetensors',
+                            },
+                            network='disabled (--network none)',
+                        ),
+                        build_contract=dict(
+                            native_loader='GB10 loads sgl_kernel/sm100/common_ops.abi3.so; single-arch sm100 incremental builds are active',
+                            build_args={'build_type': 'Release|RelWithDebInfo', 'jobs': '1..16'},
+                            cmake_editable=True,
+                            error_diagnostics='failed develop_build returns error_summary and error_artifact (read full sanitized log via artifact_query view="read")',
+                        ),
+                        local_helpers=['python_syntax_check {engine} | {files}'],
+                        evaluation_tiers=dict(
+                            tier0_mandatory='develop_build (incremental) -> develop_quality (16K/64K logprob + E0 trajectory parity)',
+                            tier1_fast_screen='develop_screen {engine} (~5m 1-wave non-scoring screen vs frozen E0 pair 1 + decode_concurrency_curves)',
+                            tier2_exploration='develop_measure {engine} (~17m single-pass full B+ vs frozen E0 pair 1; provisional_needs_confirmation; branch child candidates freely)',
+                            tier3_confirmation='confirm_performance {engine} (Scheme 2: independent_cold build + develop_quality + 2 cold-build B+ passes vs frozen E0 pairs 1 & 2 with authenticity replay -> eligible)',
+                        ),
+                    )
+            return 200, dict(**scoring_extras,
                              workspace_base=parent, active_harness=self.lineage.active().identity,
                              qualified=list(self.qualified), recent_jobs=[self._public_job(job) for job in self.jobs[-8:]],
                              remaining_node_ms=self.left, available_worker_operations=sorted(self.reservations),
@@ -907,6 +1509,20 @@ class Run:
                              research_scope=WEB_SCOPE if isinstance(self.research, WebResearch) else
                              'reviewed_public_cache' if self.research else None,
                              research_guide=research_guide)
+        if op == 'research_repo' and isinstance(self.research, WebResearch):
+            need(self.assets is not None and {'repo', 'commit'} <= set(args) <= {'repo', 'commit', 'subpath'},
+                 'research_repo requires {repo, commit, subpath?}')
+            result = self.research.repo(**args, artifact_store=self.assets)
+            self._event(op, request_sha256=digest(canonical(args)), response_sha256=digest(canonical(result)),
+                        identity=result.get('identity'), slug=result.get('slug'))
+            return 200, result
+        if op == 'research_paper' and isinstance(self.research, WebResearch):
+            need({'arxiv_id'} <= set(args) <= {'arxiv_id', 'format'},
+                 'research_paper requires {arxiv_id, format?}')
+            result = self.research.paper(**args)
+            self._event(op, request_sha256=digest(canonical(args)), response_sha256=digest(canonical(result)),
+                        identity=result.get('identity'), receipt=result.get('receipt'))
+            return 200, result
         if op in {'research_search','research_fetch','research_read','research_reuse'} and isinstance(self.research, WebResearch):
             call = {'research_search': self.research.search, 'research_fetch': self.research.fetch,
                     'research_read': self.research.read, 'research_reuse': self.research.record_reuse}[op]
@@ -1008,7 +1624,8 @@ def _budget_limited(model):
 
 def explore(output, contract, worker, launcher, lease_factory, runtime, prompt, limits, *, node_ms, calls,
             reservations, research=None, holdout_review=None, bootstrap_measure=False, paired_timing=False, scoring=None,
-            consecutive_failure_limit=3, seed_engine=None, resume=None, continuous=False, notify=None, weight_audit=None):
+            consecutive_failure_limit=3, seed_engine=None, resume=None, continuous=False, notify=None, weight_audit=None,
+            frozen_e0_references=None, protocol_change_notice=None, history_roots=None, trace_dir=None, current_run_id=None):
     """Run a fresh exploration. Live admission remains the invoking trusted CLI's responsibility."""
     output = Path(output)
     output.mkdir(exist_ok=False)
@@ -1021,6 +1638,24 @@ def explore(output, contract, worker, launcher, lease_factory, runtime, prompt, 
     need(resume is None or seed_engine is not None, 'portable resume requires a seed engine')
     lineage = Lineage(output/'harness-lineage', runtime)
     lineage.initialize(Snapshot.make({}, EMPTY, runtime))
+    merged_history_roots = []
+    seen_history = set()
+    for raw_h in (*(history_roots or ()), *((resume or {}).get('history_roots') or ())):
+        try:
+            hpath = Path(raw_h).resolve(strict=True)
+        except OSError:
+            continue
+        if hpath not in seen_history and is_archive_eligible(hpath):
+            seen_history.add(hpath)
+            merged_history_roots.append(hpath)
+    if holdout_review is not None:
+        # Sealed/holdout runs must never chain external engineering archives.
+        merged_history_roots = []
+    if merged_history_roots:
+        (output/'history-chain.json').write_bytes(canonical(dict(
+            schema='level3-history-chain-v1',
+            prior_runs=[dict(run_id=p.name, path=str(p)) for p in merged_history_roots],
+        )) + b'\n')
     spent_input = spent_output = spent_requests = 0
     rows, final, reason = [], None, 'unknown'
     with Journal(output/'trajectory.sqlite3', external_serialization=True) as journal:
@@ -1033,7 +1668,10 @@ def explore(output, contract, worker, launcher, lease_factory, runtime, prompt, 
             register_review(journal, metadata, approved_sha256=approved_hash)
         state = Run(journal, contract, lineage, worker, deadline, node_ms=node_ms, calls=calls, reservations=reservations, research=research,
                     require_measurement=bootstrap_measure, paired_timing=paired_timing, scoring=scoring,
-                    continuous=continuous, notify=notify, weight_audit=weight_audit)
+                    continuous=continuous, notify=notify, weight_audit=weight_audit,
+                    frozen_e0_references=frozen_e0_references, protocol_change_notice=protocol_change_notice,
+                    history_roots=merged_history_roots, current_trace_dir=trace_dir,
+                    current_run_id=current_run_id or output.parent.name or 'current')
         e0 = contract.from_args({'files': {}})
         state.e0 = e0
         state.add_engine(e0)
@@ -1042,12 +1680,25 @@ def explore(output, contract, worker, launcher, lease_factory, runtime, prompt, 
             need(state.develop('develop_build', e0)['status'] == 'built', 'E0 build failed')
             need(state.develop('develop_quality', e0)['status'] == 'valid', 'E0 quality failed')
             if bootstrap_measure:
-                measured = state.develop('develop_measure', e0, timing_pair=0 if paired_timing else None)
-                need(measured['status'] == 'observed', 'E0 timing failed')
-                reference = state.receipts[measured['evidence']]
-                compare_dev(reference, reference)  # Reject malformed metrics before opening Pi.
-                state.reference = reference
-                state._event('development_reference', engine=e0.digest, evidence=state.reference.evidence)
+                if state.frozen_e0_references:
+                    for p_idx, ref_wr in sorted(state.frozen_e0_references.items()):
+                        need(ref_wr.engine == e0.digest, 'frozen E0 reference engine mismatch')
+                        compare_dev(ref_wr, ref_wr, scoring_version=state.scoring)
+                        state.receipts[ref_wr.evidence] = ref_wr
+                        saved_ref = journal.put('level3_worker_result', asdict(ref_wr))
+                        state._event('frozen_e0_registered', engine=e0.digest, pair=p_idx,
+                                     evidence=ref_wr.evidence, result_object=saved_ref)
+                    state.reference = state.frozen_e0_references[min(state.frozen_e0_references)]
+                    state._event('development_reference', engine=e0.digest, evidence=state.reference.evidence)
+                else:
+                    measured = state.develop('develop_measure', e0, timing_pair=0 if paired_timing else None)
+                    need(measured['status'] == 'observed', 'E0 timing failed')
+                    reference = state.receipts[measured['evidence']]
+                    compare_dev(reference, reference, scoring_version=state.scoring)  # Reject malformed metrics before opening Pi.
+                    state.reference = reference
+                    state._event('development_reference', engine=e0.digest, evidence=state.reference.evidence)
+            if resume is not None and resume.get('asset_identities') and state.assets is not None:
+                state.assets.import_objects(resume['asset_root'], resume['asset_identities'])
             initial = e0
             if seed_engine is not None and seed_engine.digest != e0.digest:
                 state.add_engine(seed_engine, e0.digest)
@@ -1062,15 +1713,21 @@ def explore(output, contract, worker, launcher, lease_factory, runtime, prompt, 
             wip_id = None
             if resume is not None:
                 if initial.digest == seed_engine.digest:
+                    for h_draft in resume.get('harness_versions', ()):
+                        lineage.submit(MODE, {k: v.encode('utf-8') for k, v in h_draft['files'].items()}, h_draft['load'])
                     snapshot = resume['harness']
                     current = lineage.active()
                     version = lineage.submit(MODE, dict(snapshot.items), snapshot.manifest['load'])
                     lineage.activate(MODE, version, current.identity, actor='controller_resume',
                                      request_id=resume['checkpoint'])
+                    for entry_eng in resume.get('registered_engines', ()):
+                        cand_obj = entry_eng['engine_obj'] if 'engine_obj' in entry_eng else contract.from_args(entry_eng['args'])
+                        p_list = entry_eng.get('parents') or [initial.digest]
+                        for parent_id in p_list:
+                            state.add_engine(cand_obj, parent_id if parent_id in state.engines else initial.digest)
                     if resume['wip'] is not None:
                         wip_id = state.add_engine(resume['wip'], initial.digest)
-                    if resume.get('asset_identities'):
-                        state.assets.import_objects(resume['asset_root'], resume['asset_identities'])
+                        state.latest_submitted_engine = wip_id
                     if resume.get('research_identities') and isinstance(state.research, WebResearch):
                         state.research.import_pages(resume['research_root'], resume['research_identities'])
                     state.historical_facts = resume['recent_facts']
@@ -1078,8 +1735,25 @@ def explore(output, contract, worker, launcher, lease_factory, runtime, prompt, 
                                  historical_facts=resume['recent_facts'])
                 else:
                     state._event('checkpoint_import_refused', checkpoint=resume['checkpoint'])
+            if protocol_change_notice is not None:
+                need(isinstance(protocol_change_notice, dict) and isinstance(protocol_change_notice.get('summary_text'), str)
+                     and bool(protocol_change_notice['summary_text'].strip()),
+                     'protocol_change_notice requires non-empty summary_text')
+                state._event('external_protocol_change_notice',
+                             actor='operator_protocol_update',
+                             provenance='external_operator_not_agent_harness',
+                             notice_sha256=digest(canonical(protocol_change_notice)),
+                             notice=protocol_change_notice)
+                if protocol_change_notice.get('infrastructure_updates'):
+                    infra = protocol_change_notice['infrastructure_updates']
+                    state._event('external_infrastructure_update',
+                                 actor='operator_infrastructure_update',
+                                 provenance='external_operator_not_agent_harness',
+                                 update_sha256=digest(canonical(infra)),
+                                 updates=infra)
             last = state.checkpoint(initial.digest, wip_id)
             segment = state.lifecycle.start(last)
+            notice_injected_segment = segment if protocol_change_notice is not None else None
         except (ValueError, RuntimeError, OSError) as exc:
             reason, failure = 'bootstrap_failed', type(exc).__name__
             state._event(reason, error=failure)
@@ -1098,6 +1772,20 @@ def explore(output, contract, worker, launcher, lease_factory, runtime, prompt, 
                 reason = 'resource_limit'
                 state.lifecycle.stop(segment, cause=reason)
                 break
+            min_free_gib = int(os.environ.get('EE_MIN_FREE_DISK_GIB', '0'))
+            if min_free_gib > 0:
+                from shutil import disk_usage as _disk_usage
+                free_bytes = _disk_usage(output).free
+                if free_bytes < min_free_gib * (1 << 30):
+                    saved_commits = [ev['checkpoint'] for ev in state.events if ev['operation'] == 'checkpoint_saved']
+                    if saved_commits:
+                        last = state._recovery_checkpoint(saved_commits[-1], lineage.active().identity)
+                    reason = 'host_disk_reserve_reached'
+                    state._event(reason, segment=segment, free_bytes=free_bytes, min_free_bytes=min_free_gib * (1 << 30))
+                    if notify:
+                        notify(reason, dict(segment=segment, free_bytes=free_bytes))
+                    state.lifecycle.stop(segment, cause=reason)
+                    break
             entry = state.lifecycle.entry(segment)
             current = lineage.get(entry.harness)
             draft = state.engines[state.drafts[entry.wip][1]] if entry.wip else None
@@ -1110,6 +1798,12 @@ def explore(output, contract, worker, launcher, lease_factory, runtime, prompt, 
             if continuous:
                 state._event('segment_started', segment=segment, checkpoint=last, engine=entry.engine.engine, harness=entry.harness)
             entry_prompt = prompt + f'\n\nSegment {segment}. Verified Engine: {entry.engine.engine}. Active Harness: {entry.harness}. Use facts for current state.'
+            if protocol_change_notice is not None and segment == notice_injected_segment:
+                entry_prompt += (
+                    '\n\n[EXTERNAL PROTOCOL CHANGE NOTICE — actor: operator_protocol_update; '
+                    'external evaluation update, separate from Agent Harness]\n'
+                    + protocol_change_notice['summary_text'].strip()
+                )
             gateway = None
             # Separate append-only stream; do not put exception stacks into Pi or its public trace.
             audit = RpcAudit(output/f'rpc-segment-{segment:03}.jsonl')
@@ -1117,7 +1811,12 @@ def explore(output, contract, worker, launcher, lease_factory, runtime, prompt, 
                 gateway._audit(**record)
             try:
                 with state.handler(segment, entry, audit=job_audit) as dispatch:
-                    gateway = Gateway(lease, dispatch, delivery_complete=lambda: state.pending is not None, audit=audit)
+                    gateway = Gateway(
+                        lease, dispatch,
+                        delivery_complete=lambda: state.pending is not None,
+                        stop_reason=lambda: 'worker_unavailable' if state.worker_invalid else None,
+                        audit=audit,
+                    )
                     report = launcher(state.engines[entry.engine.engine], current, entry_prompt, gateway,
                                       seconds=None if left is None else left//1000, draft=draft)
             except KeyboardInterrupt:
@@ -1217,21 +1916,21 @@ def explore(output, contract, worker, launcher, lease_factory, runtime, prompt, 
                 consecutive_failures = consecutive_failures + 1 if recover == previous_failure and not progressed else 1
                 previous_failure = recover
                 if consecutive_failures >= consecutive_failure_limit:
+                    saved_commits = [event['checkpoint'] for event in state.events if event['operation'] == 'checkpoint_saved']
+                    if saved_commits:
+                        last = state._recovery_checkpoint(saved_commits[-1], lineage.active().identity)
                     reason = 'repeated_failure_paused'
                     state._event(reason, cause=recover, consecutive=consecutive_failures)
                     state.lifecycle.stop(segment, cause=reason)
                     break
                 if recover == 'network_failure':
-                    delay = min(60, 5 * 2 ** (consecutive_failures - 1))
+                    delay = min(120, 5 * 2 ** (consecutive_failures - 1))
                     state._event('infrastructure_backoff', segment=segment, cause=recover, seconds=delay)
                     sleep(delay)
             if recover in RECOVERABLE:
-                # Last explicit checkpoint is optional; the active Harness must be bound at recovery time.
-                candidate = [event['checkpoint'] for event in state.events if event['operation'] == 'checkpoint_saved'][-1]
-                cp = state.lifecycle.load(candidate)
-                if cp.harness != lineage.active().identity:
-                    candidate = state.lifecycle.save(replace(cp, harness=lineage.active().identity))
-                    state.audit_candidate('checkpoint', cp.engine, checkpoint=candidate, recovery=True)
+                # Last explicit checkpoint is optional; bind active Harness and latest WIP without promoting unverified candidates.
+                base_candidate = [event['checkpoint'] for event in state.events if event['operation'] == 'checkpoint_saved'][-1]
+                candidate = state._recovery_checkpoint(base_candidate, lineage.active().identity)
                 try:
                     segment = state.lifecycle.handoff(segment, candidate, active_harness=lineage.active().identity,
                                                       abnormal_cause=None if deadline is None and recover == 'context_generation_window' else recover)

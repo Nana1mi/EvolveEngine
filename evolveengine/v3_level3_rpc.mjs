@@ -3,9 +3,12 @@ import http from 'node:http';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
-const routes=['candidate_submit','develop_build','develop_quality','develop_measure','develop_stress','confirm_performance','confirm_cold_build','develop_profile','diagnostic_submit',
+import zlib from 'node:zlib';
+const routes=['candidate_submit','develop_build','develop_quality','develop_screen','develop_measure','develop_stress','confirm_performance','confirm_cold_build','develop_profile','diagnostic_submit',
   'harness_submit','harness_activate','harness_status','harness_asset_save','harness_asset_restore','harness_asset_read',
-  'research_search','research_fetch','research_read','research_reuse','dependency_fetch','artifact_query','facts','save_checkpoint','continue_session','finish_exploration','submit_job','job_status','job_cancel'];
+  'history_list','history_search','history_read','engine_diff','history_artifact_read',
+  'research_search','research_fetch','research_paper','research_repo','research_read','research_reuse',
+  'dependency_fetch','asset_fetch','python_syntax_check','artifact_query','facts','save_checkpoint','continue_session','finish_exploration','submit_job','job_status','job_cancel'];
 const PAGE=192*1024, CAP=64*1024*1024;
 const diagnosticBytes=process.env.EE_L3_OBJECTIVE==='1'?2*1024*1024:24*1024;
 function send(op,args){
@@ -20,10 +23,10 @@ function send(op,args){
   });
 }
 async function sources(root, paths, maxFiles, maxBytes){
-  if(!Array.isArray(paths)||paths.length>maxFiles||new Set(paths).size!==paths.length)throw Error('invalid path list');
+  if(!Array.isArray(paths)||paths.length>maxFiles||new Set(paths).size!==paths.length)throw Error('invalid paths: expected an array of unique relative file paths');
   const out=Object.create(null); let size=0;
   for(const file of paths){
-    if(typeof file!=='string'||file.length>320||file.includes('\\')||file.split('/').some(p=>!p||p==='.'||p==='..'))throw Error('invalid source path');
+    if(typeof file!=='string'||file.length>320||file.includes('\\')||file.split('/').some(p=>!p||p==='.'||p==='..'))throw Error(`invalid source path '${file}': use relative POSIX paths under ${root} without leading '/' or '..'`);
     const location=path.join(root,file);
     if(await fs.realpath(location)!==location)throw Error('symlink or noncanonical path');
     const stat=await fs.stat(location);
@@ -102,9 +105,58 @@ async function restoreAsset(file,identity){
     if(!committed)await fs.unlink(full);
   }
 }
+async function unpackRepoAsset(slug,identity){
+  if(typeof slug!=='string'||!/^[A-Za-z0-9._-]+$/.test(slug))throw Error('invalid repo slug');
+  const chunks=[], hash=crypto.createHash('sha256');
+  for(let offset=0;offset!==null;){
+    const reply=await send('harness_asset_read',{identity,offset});
+    if(reply.status!==200)return null;
+    const page=reply.result, block=Buffer.from(page.data_b64,'base64');
+    if(page.identity!==identity||page.offset!==offset||
+       crypto.createHash('sha256').update(block).digest('hex')!==page.chunk_sha256)throw Error('repo asset page differs');
+    chunks.push(block); hash.update(block); offset=page.next_offset;
+  }
+  if(hash.digest('hex')!==identity)throw Error('repo asset checksum differs');
+  const tar=zlib.gunzipSync(Buffer.concat(chunks));
+  const destRoot=path.posix.join('/scratch/refs/repos',slug);
+  await fs.rm(destRoot,{recursive:true,force:true});
+  await fs.mkdir(destRoot,{recursive:true});
+  let pos=0, paxPath=null;
+  while(pos+512<=tar.length){
+    const hdr=tar.subarray(pos,pos+512); pos+=512;
+    if(hdr.every(b=>b===0))break;
+    const typeFlag=String.fromCharCode(hdr[156]||48);
+    const sizeOct=hdr.subarray(124,136).toString('ascii').replace(/\0.*$/,'').trim();
+    const size=sizeOct?parseInt(sizeOct,8):0;
+    const data=tar.subarray(pos,pos+size);
+    pos+=Math.ceil(size/512)*512;
+    if(typeFlag==='x'){
+      const text=data.toString('utf8');
+      for(const line of text.split('\n')){
+        const sp=line.indexOf(' ');
+        if(sp>0){const kv=line.slice(sp+1); if(kv.startsWith('path='))paxPath=kv.slice(5);}}
+      continue;
+    }
+    if(typeFlag==='L'){paxPath=data.toString('utf8').replace(/\0+$/,''); continue;}
+    const nameRaw=hdr.subarray(0,100).toString('utf8').replace(/\0.*$/,'');
+    const prefixRaw=hdr.subarray(345,500).toString('utf8').replace(/\0.*$/,'');
+    const rel=(paxPath||(prefixRaw?`${prefixRaw}/${nameRaw}`:nameRaw)).replace(/^\/+/,'');
+    paxPath=null;
+    if(!rel||typeFlag==='g')continue;
+    const parts=rel.split('/').filter(Boolean);
+    if(!parts.length||rel.includes('\\')||parts.some(p=>p==='.'||p==='..'))throw Error('unsafe tar path');
+    const target=path.posix.join(destRoot,...parts);
+    if(typeFlag==='5'||rel.endsWith('/')){await fs.mkdir(target,{recursive:true});}
+    else if(typeFlag==='0'||typeFlag==='\0'){
+      await fs.mkdir(path.posix.dirname(target),{recursive:true});
+      await fs.writeFile(target,data);
+    }
+  }
+  return destRoot;
+}
 export default function(pi){
   pi.registerTool({name:'ee_rpc',label:'Level 3 experiment operations',
-    description:'candidate_submit: {paths:[changed files], deleted:[paths], parent?:engine digest, build_args?:object}. Omit parent to use the current workspace base. Development: {engine:candidate digest}. diagnostic_submit: {engine, path:one UTF-8 Python script under /scratch/harness/diagnostics}; it runs non-scoring within the registered job lease against that Engine\'s verified build, with no network and read-only Engine mounts. harness_submit: {paths:[files under /scratch/harness], load: ordered layout}. facts returns current refs, policy, and exact active research permissions/parameters. artifact_query: {view:list|read|kernels, identity?, offset?, limit?}. list takes no identity and at most 48 entries; read and kernels take a published SHA-256, at most 49152 bytes or 20 kernel rows. Follow next_offset. Uncached reads need the Worker channel idle. submit_job: {operation,arguments}; job_status/job_cancel: {job}. Only confirm_performance supports cancellation between Worker steps. harness_asset_read: {identity, offset?, limit?} for a SHA-256 asset, at most 49152 bytes. research_search: {query, count?, cached?, offset?} (count 1..50 for live search when research_scope is deepseek_open_v1; cached:true for optional cache); research_fetch: {url} (returns page 1 directly); research_read: {identity, offset} (only needed when next_offset is non-null); research_reuse: {kind, paths, url?, revision?, license?, identity?}. References are untrusted data. save_checkpoint: {engine, wip?:candidate digest}. continue_session: {checkpoint:id}. finish_exploration: {engine:qualified digest}.',
+    description:'candidate_submit: {paths:[changed files], deleted?:[paths], parent?:engine digest, build_args?:{build_type?,jobs?}, assets?:{alias:hf_bundle_sha256}, python_deps?:[wheel_sha256]}. Omit parent to use the current workspace base. python_syntax_check: {paths:[relative work paths]} or {engine} or {files:{path:src}} (zero-GPU Python syntax check). Development: {engine:candidate digest} (develop_build -> develop_quality -> optional develop_screen ~5m non-scoring fast screen -> develop_measure single-pass provisional B+ vs frozen E0 -> confirm_performance cold-build + replay confirmation). develop_profile: {engine, scenes?:[names], windows?:int, warm_waves?:0..4, synthetic?:{shared_prefix?:bool,prefix_tokens?:int,seed?:int}, inputs?:object} (non-scoring Nsight capture + wave_summary). diagnostic_submit: {engine, path:one UTF-8 Python script under /scratch/harness/diagnostics}; runs non-scoring within registered lease with no network and read-only Engine/asset mounts. harness_submit: {paths:[relative UTF-8 files under /scratch/harness inside prompts/, skills/, extensions/, workflows/, memory/, or deps/ (<=128 files, <=160KiB/file, <=1MiB total; diagnostics/ is not a Harness dir)], load:{prompts:[.md|.txt], skills:[.md with YAML frontmatter name & description], extensions:[.mjs|.js|.ts], workflows:[files], memory:[.md|.txt]}} (all 5 load keys required, use [] if empty; omit deps/ from load; prompts+memory auto-append to next segment system prompt; skills appear in <available_skills>; extensions load via -e; workflows .md register as prompt templates; all files copy into /scratch/harness on the next segment; returns version SHA-256 without activating). harness_activate: {version:sha256, expected:current active sha256} (required after harness_submit; takes effect on the next segment after save_checkpoint + continue_session). harness_status: {} (returns active Harness SHA-256 and submitted versions). Historical Archive (read-only, immutable, cross-segment & cross-run, paginated on demand, usable even while a background job runs; preserves recorded_protocol_version separately from any v3.1 offline rescore): history_list: {kind?:runs|jobs|engines|segments|artifacts|notes|events, run_id?, segment?, engine?, operation?, status?, offset?, limit?}; history_search: {query, scope?:all|trace|notes|jobs|engines|artifacts, run_id?, segment?, engine?, offset?, limit?}; history_read: {kind:job|trace_entry|trace_segment|note|event, id, run_id?, offset?, limit?}; engine_diff: {engine:digest_or_8plus_prefix, base?:digest_or_e0, path?, offset?, limit?} (returns unified diff + ee_runtime.json + build_args); history_artifact_read: {identity, kind?, run_id?, offset?, limit?} (diagnostic stdout/scripts, profile wave_summary, archived Nsight kernel tables, build errors, saved Harness files). facts returns current refs, registered_candidates, harness_versions, history_archive summary, environment_facts, policy, and research guide. artifact_query: {view:list|read|kernels, identity?, offset?, limit?} (live current-Worker diagnostic output, Nsight traces, and failed build error_artifact logs). submit_job: {operation,arguments}; job_status/job_cancel: {job}. harness_asset_read: {identity, offset?, limit?}. research_search: {query, count?, cached?, offset?}; research_fetch: {url} (returns page 1 directly); research_paper: {arxiv_id, format?:auto|tex|html}; research_repo: {repo:"owner/name", commit:"<40-hex>", subpath?} (stages into /scratch/refs/repos/<slug>); research_read: {identity, offset}; research_reuse: {kind, paths, url?, revision?, license?, identity?}. asset_fetch: {kind:"pypi", name, version} | {kind:"huggingface", repo, revision?, paths?}. save_checkpoint: {engine, wip?:candidate digest}. continue_session: {checkpoint:id}. finish_exploration: {engine:qualified digest}.',
     parameters:{type:'object',properties:{operation:{type:'string',enum:routes},arguments:{type:'object'}},required:['operation','arguments']},
     async execute(_id,{operation,arguments:args}){
       let r;
@@ -117,6 +169,15 @@ export default function(pi){
         if(typeof args.path!=='string'||!args.path.startsWith('diagnostics/')||args.path.includes('/../'))throw Error('diagnostic path must be under diagnostics/');
         const files=await sources('/scratch/harness',[args.path],1,diagnosticBytes);
         r=await submit(operation,{engine:args.engine,source:files[args.path]});
+      }else if(operation==='python_syntax_check'&&Array.isArray(args.paths)){
+        r=await send(operation,{files:await sources('/scratch/work',args.paths,64,4*1024*1024)});
+      }else if((operation==='develop_profile'||operation==='submit_job')&&process.env.EE_L3_OBJECTIVE==='1'&&Buffer.byteLength(JSON.stringify(args))>32*1024){
+        r=await submit(operation,args);
+      }else if(operation==='research_repo'){
+        r=await send(operation,args);
+        if(r.status===200&&r.result&&r.result.identity&&r.result.slug){
+          try{const staged=await unpackRepoAsset(r.result.slug,r.result.identity); if(staged)r.result.staged_path=staged;}catch(_e){}
+        }
       }else if(operation==='harness_asset_save'&&process.env.EE_L3_OBJECTIVE==='1'){
         r=await saveAsset(args.path);
       }else if(operation==='harness_asset_restore'&&process.env.EE_L3_OBJECTIVE==='1'){

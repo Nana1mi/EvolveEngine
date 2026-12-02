@@ -14,7 +14,10 @@ from time import monotonic
 from .v3_harness import canonical, digest
 from .v3_level3_collect import DockerObserver, artifact_space, stage_inputs
 from .v3_level3_evidence import file_sha256
-from .v3_level3_deploy import DockerService, RUNTIME_ENV, TARGET, runtime_container_args, runtime_tmpfs
+from .v3_level3_deploy import (
+    ASSETS_TARGET, DEPS_TARGET, DockerService, RUNTIME_ENV, TARGET,
+    runtime_container_args, runtime_env_for, runtime_tmpfs,
+)
 from .v3_level3_gb10 import docker_command, docker_env
 from .v3_level3_worker import ObservationUnavailable
 
@@ -29,6 +32,7 @@ MIN_MS = 20000
 MAX_MS = 180000
 ENGINEERING_MS = 2 * 60 * 60 * 1000
 MEMORY_MIB = 8192
+ENGINEERING_MEMORY_MIB = 32768
 SCRATCH_MIB = 1024
 
 
@@ -56,23 +60,29 @@ def request(source, *, max_script=MAX_SCRIPT):
     return raw
 
 
-def attest(raw, deployment, image, gpu, inputs, name):
+def attest(raw, deployment, image, gpu, inputs, name, *, memory_mib=MEMORY_MIB):
     host, config = raw['HostConfig'],raw['Config']
     devices = host['DeviceRequests']
     keys = {m['Destination']:(m['Source'],m['RW'],m['Type']) for m in raw['Mounts']}
+    expected_mounts = {TARGET:(str(deployment.tree),False,'bind'),MOUNT:(str(inputs),False,'bind')}
+    if getattr(deployment, 'deps_dir', None) is not None:
+        expected_mounts[DEPS_TARGET] = (str(deployment.deps_dir), False, 'bind')
+    for alias, _, folder in getattr(deployment, 'asset_mounts', ()):
+        expected_mounts[f'{ASSETS_TARGET}/{alias}'] = (str(folder), False, 'bind')
     env = dict(item.split('=',1) for item in config['Env'])
+    expected_env = runtime_env_for(deployment)
     ident = raw['Id']
     need(re.fullmatch('[a-f0-9]{64}',ident) and raw['Name']=='/'+name and raw['Image']==image
          and raw['State']['Running'] is False and host['NetworkMode']=='none' and host['ReadonlyRootfs'] is True
          and host['Privileged'] is False and host['PidMode'] in ('','private') and host['IpcMode']=='private'
          and not host['PortBindings'] and not host['Devices'] and host['CapDrop']==['ALL'] and not host['CapAdd']
          and host['SecurityOpt']==['no-new-privileges'] and host['PidsLimit']==512
-         and host['Memory']==MEMORY_MIB*(1<<20) and host['Tmpfs']==runtime_tmpfs(SCRATCH_MIB)
+         and host['Memory']==memory_mib*(1<<20) and host['Tmpfs']==runtime_tmpfs(SCRATCH_MIB)
          and len(devices)==1 and devices[0]['DeviceIDs']==[gpu] and devices[0]['Count']==0
          and ['gpu'] in devices[0]['Capabilities'] and config['User']=='12345:12345'
          and config['Entrypoint']==[ENTRY] and config['Cmd']==list(ARGV)
-         and all(env.get(k)==v for k,v in RUNTIME_ENV.items())
-         and len(raw['Mounts'])==len(keys) and keys=={TARGET:(str(deployment.tree),False,'bind'),MOUNT:(str(inputs),False,'bind')},
+         and all(env.get(k)==v for k,v in expected_env.items())
+         and len(raw['Mounts'])==len(keys) and keys==expected_mounts,
          'diagnostic runtime scope drift')
     return ident
 
@@ -95,6 +105,8 @@ class DockerDiagnostic(DockerService):
         super().__init__(spec,docker=docker)
         self.exclusive = exclusive
         self.retain_artifacts = retain_artifacts
+        self.extended = bool(extended)
+        self.memory_mib = ENGINEERING_MEMORY_MIB if extended else MEMORY_MIB
         self.maximum_ms = ENGINEERING_MS if extended else MAX_MS
         self.maximum_script = ENGINEERING_SCRIPT if extended else MAX_SCRIPT
 
@@ -131,13 +143,14 @@ class DockerDiagnostic(DockerService):
                 missing = self._call(('inspect',name),3)
                 need(missing.returncode==1 and b'no such' in missing.stderr.lower(),'diagnostic container is not fresh')
                 args = runtime_container_args(deployment,image=self.spec.image,name=name,gpu_uuid=self.spec.gpu_uuid,
-                                              scratch_mib=SCRATCH_MIB,memory_mib=MEMORY_MIB)
+                                              scratch_mib=SCRATCH_MIB,memory_mib=self.memory_mib)
                 try:
                     cid = dock('create',*args,'--pull=never','--ipc','private','--no-healthcheck','--restart','no',
                                '--log-driver','none','--mount',f'type=bind,src={inputs},dst={MOUNT},readonly',
                                '--entrypoint',ENTRY,self.spec.image,*ARGV).decode().strip()
                     view, = json.loads(dock('inspect',name))
-                    need(cid==attest(view,deployment,self.spec.image_id,self.spec.gpu_uuid,inputs,name),
+                    need(cid==attest(view,deployment,self.spec.image_id,self.spec.gpu_uuid,inputs,name,
+                                     memory_mib=self.memory_mib),
                          'unexpected diagnostic container identity')
                     document(output/'docker.inspect.json',view)
                     try:

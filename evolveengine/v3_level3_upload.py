@@ -10,7 +10,8 @@ from tempfile import SpooledTemporaryFile
 FRAME_BYTES = 192 * 1024
 MAX_BYTES = 64 * 1024 * 1024
 OPERATIONS = {'candidate_submit': MAX_BYTES, 'harness_submit': 2 * 1024 * 1024,
-              'diagnostic_submit': 128 * 1024}
+              'diagnostic_submit': 128 * 1024, 'develop_profile': 16 * 1024 * 1024,
+              'submit_job': 16 * 1024 * 1024}
 
 
 def _check(ok, error):

@@ -155,15 +155,41 @@ def _verify(run, contract, proposal_segment=None):
             documents['weight-audit/packet.json']=weights.wire(doc)
             documents['weight-audit/review.json']=weights.wire(report)
         e0_id = contract.from_args({'files': {}}).digest
+        frozen_list = []
+        frozen_by_ev = {}
+        raw_frozen = registration.get('frozen_e0_references')
+        if raw_frozen is not None:
+            _need(type(raw_frozen) is dict and bool(raw_frozen), 'Invalid frozen E0 references in registration')
+            journal_frozen = {
+                r['pair']: r for (raw,) in db.execute("SELECT content FROM events WHERE id LIKE 'dispatch/%' ORDER BY id")
+                if (r := json.loads(raw)).get('operation') == 'frozen_e0_registered'
+            }
+            _need(set(journal_frozen) == {int(k) for k in raw_frozen}, 'Frozen E0 registration differs from journal')
+            for k in sorted(raw_frozen, key=lambda x: int(x)):
+                p_idx = int(k)
+                f_row = raw_frozen[k]
+                j_ev = journal_frozen[p_idx]
+                obj_id = object_digest({'kind': 'level3_worker_result', 'content': f_row})
+                stored = db.execute('SELECT content FROM objects WHERE id = ? AND kind = ?',
+                                    (obj_id, 'level3_worker_result')).fetchone()
+                _need(stored is not None and json.loads(stored[0]) == f_row and j_ev['result_object'] == obj_id
+                      and j_ev['evidence'] == f_row['evidence'] and f_row['engine'] == e0_id
+                      and f_row['operation'] == 'develop_measure' and f_row['status'] == 'observed'
+                      and (f_row['data'].get('output_authentication') or {}).get('status') == 'verified',
+                      'Frozen E0 reference receipt failed journal verification')
+                frozen_list.append(dict(f_row, frozen_e0=True))
+                frozen_by_ev[f_row['evidence']] = f_row
         for point in trajectory['points']:
             if (point['engine'], point['build']) != (chosen['engine'], chosen['build']):
                 continue
             development = point['development']
             meter = jobs.get(development['receipt'], {})
-            baseline = jobs.get(development['reference'], {})
+            baseline = jobs.get(development['reference']) or frozen_by_ev.get(development['reference'], {})
             _need((meter.get('engine'), meter.get('build')) == (chosen['engine'], chosen['build']) and
                   baseline.get('engine') == e0_id, 'Development receipt does not match Engine or E0')
-            replayed = compare_dev(_measurement(baseline), _measurement(meter),replay_floors=(scoring or {}).get('replay_audit_floors'))
+            replayed = compare_dev(_measurement(baseline), _measurement(meter),
+                                   replay_floors=(scoring or {}).get('replay_audit_floors'),
+                                   scoring_version=(scoring or {}).get('version'))
             if scoring:
                 replayed.update(scoring_version=scoring['version'],
                                 weighted_score=business.weighted_score(replayed['scene_ratios'],
@@ -203,7 +229,8 @@ def _verify(run, contract, proposal_segment=None):
                                            'development_workload_drift'} and r['engine'] == chosen['engine']
                           and jobs[r['candidate']]['build'] == chosen['build'] for r in durable_jobs),
                   'Chosen build has a timed output mismatch')
-            summary = business.summarize_build(result['jobs'], chosen['engine'], chosen['build'],
+            summary_jobs = [*frozen_list, *result['jobs']] if frozen_list else result['jobs']
+            summary = business.summarize_build(summary_jobs, chosen['engine'], chosen['build'],
                                                business.VERSION if scoring['version'] == business.VERSION else scoring)
             if scoring and 'replay_audit_floors' in scoring and 'historical_sampling' in score:
                 hist=score['historical_sampling']
@@ -263,6 +290,17 @@ def export_delivery(run, output, contract, *, proposal_segment=None):
             reuse.append(dict(receipt=pin, delivered_paths=matched, **row))
     if reuse:
         manifest['research_attribution_sha256'] = digest(canonical(reuse)+b'\n')
+    bound_assets = []
+    if source.get('assets') or source.get('python_deps'):
+        from .v3_level3_assets import read_asset_sidecar, validate_candidate_bindings
+        assets_root = run / 'run/harness-assets'
+        chosen_engine = contract.from_args(source)
+        validate_candidate_bindings(assets_root, chosen_engine)
+        for dep_id in chosen_engine.python_deps:
+            bound_assets.append(dict(binding='python_dep', **read_asset_sidecar(assets_root, dep_id)))
+        for alias, bundle_id in sorted(chosen_engine.assets.items()):
+            bound_assets.append(dict(binding='asset_mount', alias=alias, **read_asset_sidecar(assets_root, bundle_id)))
+        manifest['engine_assets_sha256'] = digest(canonical(bound_assets) + b'\n')
     with TemporaryDirectory(prefix='.level3-export-', dir=output.parent) as temporary:
         staged = Path(temporary) / 'delivery'
         staged.mkdir()
@@ -278,6 +316,8 @@ def export_delivery(run, output, contract, *, proposal_segment=None):
                 (staged/name).parent.mkdir(exist_ok=True)
                 (staged/name).write_bytes(documents[name])
         (staged / 'engine-source.json').write_bytes(source_bytes)
+        if bound_assets:
+            (staged / 'engine-assets.json').write_bytes(canonical(bound_assets) + b'\n')
         (staged / 'manifest.json').write_bytes(canonical(manifest) + b'\n')
         (staged / 'evidence.json').write_bytes(canonical(dict(build=build, quality=quality, measurements=measurements)) + b'\n')
         if notices:

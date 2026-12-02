@@ -198,8 +198,17 @@ class HarnessAssets:
                 finally:
                     temporary.unlink(missing_ok=True)
             self.assets.publish(target, kind='harness_asset', label=identity, expected=identity)
-            proof = source / f'{identity}.npm.json'
-            if proof.is_file() and not proof.is_symlink():
-                dest = self.root / proof.name
-                if not dest.exists():
-                    copyfile(proof,dest)
+            for suffix in ('npm', 'asset', 'repo'):
+                proof = source / f'{identity}.{suffix}.json'
+                if proof.is_file() and not proof.is_symlink():
+                    dest = self.root / proof.name
+                    if not dest.exists():
+                        copyfile(proof, dest)
+                    if suffix == 'asset':
+                        import json
+                        doc = json.loads(dest.read_bytes())
+                        for fentry in doc.get('files') or ():
+                            if isinstance(fentry, dict) and 'sha256' in fentry:
+                                fsha = fentry['sha256']
+                                if fsha != identity and (source / fsha).is_file():
+                                    self.import_objects(source, [fsha])

@@ -16,6 +16,8 @@ await fs.mkdir('/scratch/work',{recursive:true});await fs.mkdir('/scratch/pi',{r
 await fs.cp('/input/engine','/scratch/work',{recursive:true,force:false,errorOnExist:true});
 try{await fs.cp('/input/harness','/scratch/harness',{recursive:true,force:false,errorOnExist:true});}
 catch(e){if(e.code!=='ENOENT')throw e;await fs.mkdir('/scratch/harness');}
+try{await fs.cp('/input/refs','/scratch/refs',{recursive:true,force:false,errorOnExist:false});}
+catch(e){if(e.code!=='ENOENT')throw e;}
 const settings = {compaction: {enabled: false}, retry: {enabled: false, provider: {maxRetries: 0}}};
 if (spec.provider_timeout_ms) {
   settings.httpIdleTimeoutMs = spec.provider_timeout_ms;

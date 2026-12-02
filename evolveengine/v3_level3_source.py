@@ -202,32 +202,57 @@ def read_source_archive(archive_path, *, expected_sha256: str, expected_root: st
 
 
 def _build_args(value):
-    """The worker maps these values into its fixed build recipe, never a shell command."""
+    """The worker maps these values into its fixed build recipe, never a shell command.
+
+    Only fields honored by the pinned PEP 517 / CMake recipe are admitted here;
+    compiler optimization flags and gencode targets are researched by editing
+    the tracked CMakeLists.txt sources directly.
+    """
     _need(type(value) is dict, 'build_args must be an object')
     choices = {
         'build_type': {'Release', 'RelWithDebInfo', 'MinSizeRel', 'Debug'},
-        'cxx_optimization': {'0', '1', '2', '3', 's'},
-        'cuda_optimization': {'0', '1', '2', '3'},
     }
     out = {}
     for key, v in value.items():
         if key in choices:
             ok = type(v) is str and v in choices[key]
-        elif key == 'cuda_fast_math':
-            ok = type(v) is bool
         elif key == 'jobs':
             ok = type(v) is int and 1 <= v <= 128
-        elif key == 'cuda_architectures':
-            ok = (type(v) is list and 1 <= len(v) <= 16
-                  and all(type(a) is str and re.fullmatch(r'[1-9][0-9]{1,2}a?', a) for a in v)
-                  and len(set(v)) == len(v))
-            if ok:
-                v = v.copy()
         else:
             raise ValueError(f'unsupported build argument: {key!r}')
         _need(ok, f'invalid build argument: {key!r}')
         out[key] = v
     return canonical(out)
+
+
+_ASSET_ALIAS = re.compile(r'[a-z0-9][a-z0-9_.-]{0,63}\Z')
+_SHA256_HEX = re.compile(r'[0-9a-f]{64}\Z')
+MAX_CANDIDATE_ASSETS = 32
+MAX_CANDIDATE_DEPS = 64
+
+
+def _assets(value):
+    _need(type(value) is dict and len(value) <= MAX_CANDIDATE_ASSETS, 'assets must be a bounded alias-to-SHA256 map')
+    out = {}
+    for alias, ident in value.items():
+        _need(type(alias) is str and _ASSET_ALIAS.fullmatch(alias) is not None,
+              f'invalid candidate asset alias: {alias!r}')
+        _need(type(ident) is str and _SHA256_HEX.fullmatch(ident) is not None,
+              f'candidate asset identity must be lowercase SHA-256: {alias!r}')
+        out[alias] = ident
+    return canonical(out)
+
+
+def _python_deps(value):
+    _need(type(value) in (list, tuple) and len(value) <= MAX_CANDIDATE_DEPS,
+          'python_deps must be a bounded list of wheel asset SHA-256 digests')
+    seen = set()
+    for ident in value:
+        _need(type(ident) is str and _SHA256_HEX.fullmatch(ident) is not None,
+              'python_deps entries must be lowercase SHA-256 digests')
+        _need(ident not in seen, 'duplicate python_deps digest')
+        seen.add(ident)
+    return tuple(sorted(seen))
 
 
 def _manifest(files, modes):
@@ -244,14 +269,21 @@ def _is_utf8(data):
 
 @dataclass(frozen=True)
 class Level3Engine(SessionEngine):
-    """Immutable edits, deletes and build parameters, compatible with v3 Session."""
+    """Immutable edits, deletes, build parameters, and content-addressed asset bindings."""
     deleted: tuple[str, ...] = ()
     _build_json: bytes = b'{}'
+    _assets_json: bytes = b'{}'
+    python_deps: tuple[str, ...] = ()
 
     @property
     def build_args(self) -> dict:
         """A copy of the normalized structured arguments."""
         return json.loads(self._build_json)
+
+    @property
+    def assets(self) -> dict[str, str]:
+        """Alias -> content-addressed asset SHA-256 mounted under /ee-assets/<alias>."""
+        return json.loads(self._assets_json)
 
 
 class SourceContract:
@@ -368,8 +400,9 @@ class SourceContract:
             parent = parent.rpartition('/')[0]
 
     def _changes(self, args, existing):
-        _need(type(args) is dict and 'files' in args and args.keys() <= {'files', 'deleted', 'build_args'},
-              'candidate requires files with optional deleted and build_args')
+        _need(type(args) is dict and 'files' in args
+              and args.keys() <= {'files', 'deleted', 'build_args', 'assets', 'python_deps'},
+              'candidate requires files with optional deleted, build_args, assets, and python_deps')
         files, deleted = args['files'], args.get('deleted', [])
         _need(type(files) is dict and type(deleted) is list, 'expected file map and deletion list')
         _need(len(files) + len(deleted) <= self.max_files, 'candidate changes too many files')
@@ -396,15 +429,26 @@ class SourceContract:
 
     def _make(self, args, *, project=False):
         edits, deletions = self._changes(args, self._files)
+        assets_bytes = _assets(args.get('assets', {}))
+        assets_map = json.loads(assets_bytes)
+        deps_tuple = _python_deps(args.get('python_deps', ()))
         from . import v3_level3_startup as runtime
-        if runtime.PATH in edits: runtime.options(edits[runtime.PATH])
+        if runtime.PATH in edits:
+            needed_aliases = runtime.referenced_asset_aliases(edits[runtime.PATH])
+            _need(needed_aliases <= assets_map.keys(),
+                  'ee_runtime.json references an undeclared candidate asset alias')
         build = _build_args(args.get('build_args', {}))
         # Validate namespace/links even before publishing a candidate identity.
         tree = self._project_candidate(edits, deletions) if edits or deletions else None
-        identity = digest(canonical({'schema': _SCHEMA, 'baseline': self.baseline,
-                                     'edits': {p: digest(b) for p, b in edits.items()},
-                                     'deleted': deletions, 'build_args': json.loads(build)}))
-        engine = Level3Engine(identity, tuple(sorted(edits.items())), deletions, build)
+        payload = {'schema': _SCHEMA, 'baseline': self.baseline,
+                   'edits': {p: digest(b) for p, b in edits.items()},
+                   'deleted': deletions, 'build_args': json.loads(build)}
+        if assets_map:
+            payload['assets'] = assets_map
+        if deps_tuple:
+            payload['python_deps'] = list(deps_tuple)
+        identity = digest(canonical(payload))
+        engine = Level3Engine(identity, tuple(sorted(edits.items())), deletions, build, assets_bytes, deps_tuple)
         return (engine, tree) if project else engine
 
     def from_args(self, args: dict) -> Level3Engine:
@@ -415,7 +459,8 @@ class SourceContract:
         """Apply a relative change to a verified parent; export is still E0-relative.
 
         The caller records the parent edge separately from the content identity.
-        Build arguments are inherited when omitted; an explicit object replaces them.
+        Build arguments, bound assets, and python_deps are inherited when omitted;
+        an explicit value replaces them.
         """
         parent_args = self.to_args(parent)
         files = dict(self._files)
@@ -434,8 +479,18 @@ class SourceContract:
                 replacements.pop(path, None)
             else:
                 replacements[path] = data.decode('utf-8')
-        return self.from_args({'files': replacements, 'deleted': sorted(removed),
-                               'build_args': args.get('build_args', parent_args['build_args'])})
+        next_args = {
+            'files': replacements,
+            'deleted': sorted(removed),
+            'build_args': args.get('build_args', parent_args['build_args']),
+        }
+        assets_val = args.get('assets', parent_args.get('assets'))
+        if assets_val:
+            next_args['assets'] = assets_val
+        deps_val = args.get('python_deps', parent_args.get('python_deps'))
+        if deps_val:
+            next_args['python_deps'] = deps_val
+        return self.from_args(next_args)
 
     def _project_candidate(self, edits, deleted):
         files = dict(self._files)
@@ -452,11 +507,16 @@ class SourceContract:
         return tree
 
     def _replay(self, engine):
-        _need(type(engine) is Level3Engine and type(engine.edits) is tuple and type(engine.deleted) is tuple,
+        _need(type(engine) is Level3Engine and type(engine.edits) is tuple and type(engine.deleted) is tuple
+              and type(engine.python_deps) is tuple,
               'expected a Level 3 Engine')
         try:
             args = {'files': {path: raw.decode('utf-8') for path, raw in engine.edits},
                     'deleted': list(engine.deleted), 'build_args': engine.build_args}
+            if engine.assets:
+                args['assets'] = engine.assets
+            if engine.python_deps:
+                args['python_deps'] = list(engine.python_deps)
         except (TypeError, AttributeError, ValueError) as e:
             raise ValueError('invalid Level 3 Engine payload') from e
         verified, tree = self._make(args, project=True)

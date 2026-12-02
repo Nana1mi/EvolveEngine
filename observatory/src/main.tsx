@@ -77,13 +77,24 @@ function useSnapshot(run: RunInfo | undefined) {
         .catch(() => { if (!controller.signal.aborted) setError('Archive is unavailable.') })
       return () => controller.abort()
     }
+    let sseLive = false
+    const pollSnapshot = () =>
+      fetch(base + '/snapshot', { signal: controller.signal })
+        .then(r => { if (!r.ok) throw Error(); return r.json() })
+        .then(v => {
+          update(v)
+          setConnection(c => (c === 'Connecting' || c === 'Reconnecting') ? 'Following receipts' : c)
+        })
+        .catch(() => {})
+    pollSnapshot()
+    const timer = window.setInterval(() => { if (!sseLive) pollSnapshot() }, 8000)
     const stream = new EventSource(base + '/events')
     stream.onopen = () => setConnection('Following receipts')
-    stream.onerror = () => setConnection('Reconnecting')
+    stream.onerror = () => { sseLive = false; setConnection(c => c === 'Following receipts' ? 'Following receipts' : 'Reconnecting') }
     stream.addEventListener('snapshot', e => {
-      try { update(JSON.parse(e.data)); setConnection('Following receipts') } catch { setError('Snapshot could not be decoded.') }
+      try { sseLive = true; update(JSON.parse(e.data)); setConnection('Following receipts') } catch { setError('Snapshot could not be decoded.') }
     })
-    return () => { controller.abort(); stream.close() }
+    return () => { window.clearInterval(timer); controller.abort(); stream.close() }
   }, [id, mode])
   return { snapshot: snapshot?.id === id ? snapshot : undefined, connection, error }
 }

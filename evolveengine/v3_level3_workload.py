@@ -118,10 +118,68 @@ def profile_inputs(documents, scenes, count, seed, chat=None):
     """Separate traffic for publishable traces. Never profile any scored chat wave."""
     excluded = ({pin for waves in input_fingerprints(chat.waves).values() for wave in waves for pin in wave}
                 if chat is not None else set())
-    requested = sum(n for shape in scenes.values() for n, _ in shape) * count
-    available = sum(len(doc) for doc in documents)
+    # Always allow wrapped sampling across public profile documents so multi-lane
+    # 12K-64K scenes never fail when individual source documents fragment below n.
     return select_inputs(documents, scenes, count, seed=digest(canonical(['profile-only-v1', seed])),
-                         pair=0, previously_used=excluded, allow_wrap=requested > available)
+                         pair=0, previously_used=excluded, allow_wrap=True)
+
+
+def synthetic_profile_inputs(documents, scenes, waves, seed, *, spec=None, chat=None):
+    """Deterministic shared-prefix or cold public profile inputs from a compact descriptor."""
+    spec = dict(spec or {})
+    _require(spec.keys() <= {'shared_prefix', 'prefix_tokens', 'seed'},
+             'unsupported synthetic profile descriptor keys')
+    shared = spec.get('shared_prefix', True)
+    user_seed = spec.get('seed', 0)
+    _require(type(shared) is bool and type(user_seed) is int and 0 <= user_seed <= (1 << 31) - 1,
+             'invalid synthetic profile descriptor values')
+    prefix_override = spec.get('prefix_tokens')
+    _require(prefix_override is None or (type(prefix_override) is int and prefix_override >= 0),
+             'prefix_tokens must be a nonnegative integer')
+    excluded = ({pin for wlist in input_fingerprints(chat.waves).values() for w in wlist for pin in w}
+                if chat is not None else set())
+    if not shared and prefix_override in (None, 0):
+        return select_inputs(documents, scenes, waves,
+                             seed=digest(canonical(['profile-synthetic-cold-v1', seed, user_seed])),
+                             pair=0, previously_used=excluded, allow_wrap=True)
+    stream = _wrapped_stream(documents, max(262144, sum(n for shape in scenes.values() for n, _ in shape) * waves * 2))
+    rng = Random(int.from_bytes(sha256(canonical(['profile-synthetic-hot-v1', seed, user_seed])).digest(), 'big'))
+    out = {}
+    for scene, shape in scenes.items():
+        scene_waves = []
+        # Pick one shared prefix per scene so warm_waves populate RadixCache and timed_waves hit it
+        base_n = shape[0][0]
+        default_prefix = (0 if scene in ('W1', 'W2', 'G64K') else int(base_n * 5 // 6))
+        p_len = min(base_n - 32, prefix_override if prefix_override is not None else default_prefix)
+        p_len = max(0, p_len)
+        prefix_off = rng.randrange(max(1, len(stream) - max(p_len, 1)))
+        shared_prefix_ids = stream[prefix_off:prefix_off + p_len] if p_len > 0 else []
+        for _w in range(waves):
+            wave_reqs = []
+            for lane, (n, _) in enumerate(shape):
+                is_cold_lane = (scene == 'W4' and lane >= 6) or p_len == 0 or n <= p_len
+                if is_cold_lane:
+                    for _ in range(64):
+                        off = rng.randrange(max(1, len(stream) - n))
+                        cand = stream[off:off + n]
+                        if digest(canonical(cand)) not in excluded:
+                            wave_reqs.append(cand)
+                            break
+                    else:
+                        raise ValueError('unable to synthesize distinct cold profile lane')
+                else:
+                    rem = n - p_len
+                    for _ in range(64):
+                        off = rng.randrange(max(1, len(stream) - rem))
+                        cand = shared_prefix_ids + stream[off:off + rem]
+                        if digest(canonical(cand)) not in excluded:
+                            wave_reqs.append(cand)
+                            break
+                    else:
+                        raise ValueError('unable to synthesize distinct hot-prefix profile lane')
+            scene_waves.append(wave_reqs)
+        out[scene] = scene_waves
+    return out
 
 
 class TimingSchedule:

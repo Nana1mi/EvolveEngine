@@ -12,6 +12,7 @@ import csv
 import hashlib
 import io
 import json
+import math
 import ntpath
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -486,6 +487,49 @@ def _quality(row, p, paths):
                             residency_limits=RESIDENCY_LIMITS)
 
 
+def _summarize_decode_curve(curve, nominal_lanes):
+    _need(type(curve) is list and 1 <= len(curve) <= 128, 'invalid wave decode_curve length')
+    prev_t = 0.0
+    dec_dt_total = 0.0
+    dec_batch_dt = 0.0
+    full_tok = 0.0
+    full_batch_dt = 0.0
+    tail_tok = 0.0
+    tail_batch_dt = 0.0
+    full_thresh = 0.85 * nominal_lanes
+    seen_full = False
+    for pt in curve:
+        _need(type(pt) is dict and set(pt) == {'t_s', 'dt_s', 'active_inflight', 'active_decode', 'total_decode_tps', 'per_lane_tps'},
+              'invalid decode_curve point keys')
+        t_s, dt_s, inf, dec, tot_tps, lane_tps = (
+            pt['t_s'], pt['dt_s'], pt['active_inflight'], pt['active_decode'], pt['total_decode_tps'], pt['per_lane_tps']
+        )
+        _need(all(type(v) in (int, float) and math.isfinite(v) for v in (t_s, dt_s, inf, dec, tot_tps, lane_tps))
+              and t_s >= prev_t and dt_s > 0
+              and 0.0 <= dec <= inf + 0.02 <= nominal_lanes + 0.02
+              and tot_tps >= 0.0 and lane_tps >= 0.0,
+              'invalid decode_curve point values')
+        prev_t = float(t_s)
+        if dec > 0.0:
+            dec_dt_total += dt_s
+            dec_batch_dt += dec * dt_s
+            if dec >= full_thresh:
+                seen_full = True
+                full_tok += tot_tps * dt_s
+                full_batch_dt += dec * dt_s
+            elif seen_full:
+                tail_tok += tot_tps * dt_s
+                tail_batch_dt += dec * dt_s
+    out = dict(
+        active_decode_mean=(dec_batch_dt / dec_dt_total) if dec_dt_total > 0.0 else 0.0,
+    )
+    if full_batch_dt > 0.0:
+        out['full_batch_per_lane_tps'] = full_tok / full_batch_dt
+    if tail_batch_dt > 0.0:
+        out['tail_batch_per_lane_tps'] = tail_tok / tail_batch_dt
+    return out
+
+
 def _measure(row, p, path):
     from math import exp, log
     _need(row['workload_sha256'] == p.measure_workload_sha256 and row['clock'] == 'external_client_monotonic',
@@ -516,6 +560,7 @@ def _measure(row, p, path):
         _need(set(p.measure_input_hashes) == set(p.scenes) and _uint(p.measure_pair) and
               row['pair_index'] == p.measure_pair, 'wrong timing request plan')
     metrics = {s: [] for s in p.scenes}
+    scene_curves = {s: [] for s in p.scenes}
     waves = _raw_rows(path, row)
     _need(len(waves) == len(expected), 'incomplete timing waves')
     for wave in waves:
@@ -526,10 +571,14 @@ def _measure(row, p, path):
         _need(type(reqs) is list and len(reqs) == len(shape), 'incomplete wave request coverage')
         starts, firsts, lasts, dones, ttft, tpot, lengths = [], [], [], [], [], [], []
         req_tps, req_p95_itl, req_cached, req_e2e, req_steady_tpot = [], [], [], [], []
+        req_chunk_p95, req_chunk_p99, req_first_chunk_toks = [], [], []
+        req_quartiles = []
+        lane_tpot = []
         for lane, (r, (n, out)) in enumerate(zip(reqs, shape)):
             rid = r['rid']
             start, first, last, done = (r[k] for k in ('start_ns', 'first_ns', 'last_ns', 'done_ns'))
             generated = r['output']
+            first_chunk_toks = r.get('first_chunk_tokens', 1)
             if p.measure_input_lengths is not None:
                 right_shape=r['input']==p.measure_input_lengths[scene][i][lane]
             elif p.chat_corpus_sha256 and scene == 'W3' and not p.workbuddy_sla:
@@ -539,6 +588,7 @@ def _measure(row, p, path):
             else:
                 right_shape = r['input'] == n
             _need(_text(rid) and rid not in rids and _uint(r['input'], 1) and _uint(generated, 1 if p.natural_eos else 2)
+                  and _uint(first_chunk_toks, 1) and first_chunk_toks <= generated
                   and right_shape and _digest(r['sha256'])
                   and r['first_token_unambiguous'] is True and r['stream_complete'] is True, 'invalid timing request')
             if p.natural_eos:
@@ -549,7 +599,7 @@ def _measure(row, p, path):
                 _need(generated == out, 'fixed-output length mismatch')
             _need(all(_uint(t) for t in (start, first, last, done))
                   and row['start_ns'] <= start < first <= last <= done <= row['end_ns']
-                  and (first < last if generated > 1 else first == last), 'invalid timing request window')
+                  and (first < last if generated > first_chunk_toks else first == last), 'invalid timing request window')
             if p.measure_input_hashes is not None:
                 prompt = r['input_sha256']
                 _need(_digest(prompt) and prompt not in inputs and prompt == p.measure_input_hashes[scene][i][lane],
@@ -588,8 +638,9 @@ def _measure(row, p, path):
                         speculative[scene]['natural_stops'] += r['finish_reason'] == 'stop'
                 if reported is not None:
                     _need(type(reported) is dict and set(reported) == {'accepted','proposed','verifies'} and
-                          _uint(reported['accepted']) and _uint(reported['proposed'], 1) and
-                          _uint(reported['verifies'], 1) and reported['accepted'] <= reported['proposed'],
+                          _uint(reported['accepted']) and _uint(reported['proposed']) and
+                          _uint(reported['verifies']) and reported['accepted'] <= reported['proposed'] and
+                          (reported['proposed'] == 0 or reported['verifies'] >= 1),
                           'invalid server-reported speculative counts')
                     if wave['timed']:
                         speculative[scene]['reported'] += 1
@@ -604,20 +655,37 @@ def _measure(row, p, path):
             dones.append(done)
             ttft.append((first - start) / 1e6)
             lengths.append(generated)
-            if generated > 1:
-                req_tpot = (last - first) / (generated - 1) / 1e6
+            req_tpot = None
+            if generated > first_chunk_toks:
+                req_tpot = (last - first) / (generated - first_chunk_toks) / 1e6
                 tpot.append(req_tpot)
                 if p.workbuddy_sla:
                     req_tps.append(1000.0 / req_tpot)
                     sec = r.get('second_ns')
-                    if generated > 2 and type(sec) is int and first <= sec < last:
-                        req_steady_tpot.append((last - sec) / (generated - 2) / 1e6)
+                    sec_tok = r.get('second_chunk_tokens', 2)
+                    if type(sec) is int and type(sec_tok) is int and first_chunk_toks < sec_tok < generated and first <= sec < last:
+                        req_steady_tpot.append((last - sec) / (generated - sec_tok) / 1e6)
                     else:
                         req_steady_tpot.append(req_tpot)
+            lane_tpot.append(req_tpot)
             if p.workbuddy_sla:
                 p95_val = r.get('p95_itl_ms')
                 _need(type(p95_val) in (int, float) and p95_val >= 0, 'missing WorkBuddy p95_itl_ms')
                 req_p95_itl.append(float(p95_val))
+                if 'chunk_p95_ms' in r:
+                    cp95 = r.get('chunk_p95_ms')
+                    cp99 = r.get('chunk_p99_ms', cp95)
+                    _need(all(type(v) in (int, float) and v >= 0 for v in (cp95, cp99)),
+                          'invalid WorkBuddy chunk_p95_ms/chunk_p99_ms')
+                    req_chunk_p95.append(float(cp95))
+                    req_chunk_p99.append(float(cp99))
+                    req_first_chunk_toks.append(first_chunk_toks)
+                q_row = r.get('progress_tpot_quartiles_ms')
+                if q_row is not None:
+                    _need(type(q_row) is list and len(q_row) == 4
+                          and all(type(v) in (int, float) and math.isfinite(v) and v >= 0 for v in q_row),
+                          'invalid WorkBuddy progress_tpot_quartiles_ms')
+                    req_quartiles.append([float(v) for v in q_row])
                 req_e2e.append((done - start) / 1e6)
                 if p.workbuddy_v2:
                     ct = r.get('cached_tokens')
@@ -625,8 +693,10 @@ def _measure(row, p, path):
                     req_cached.append(ct)
             if p.natural_eos and wave['timed'] and scene == 'W4':
                 concurrent.append(dict(wave=i, lane=lane, tokens=generated, finish_reason=r['finish_reason'],
-                                       tpot_ms=(last-first)/(generated-1)/1e6 if generated > 1 else None,
+                                       tpot_ms=req_tpot,
                                        ttft_ms=(first-start)/1e6, completed_ms=(done-start)/1e6))
+        wave_curve_summary = (_summarize_decode_curve(wave['decode_curve'], len(reqs))
+                              if 'decode_curve' in wave else None)
         a, b = min(starts), max(dones)
         if not p.natural_eos:
             _need(len(reqs) == 1 or max(firsts) < min(lasts), 'concurrent decode overlap not observed')
@@ -647,8 +717,10 @@ def _measure(row, p, path):
                 tpot_ms = sorted(src_tpot)[-4]
                 score = 1000.0 / tpot_ms
             elif rule == 'workbuddy_v2_mixed':
-                _need(len(reqs) == 8 and len(tpot) == 8, 'workbuddy v2 W4 requires 6 hot + 2 cold lanes')
-                hot_tpot = sorted(tpot[:6])[-2]
+                _need(len(reqs) == 8, 'workbuddy v2 W4 requires 6 hot + 2 cold lanes')
+                hot_vals = [lane_tpot[j] for j in range(6) if lane_tpot[j] is not None]
+                _need(len(hot_vals) == 6, 'workbuddy v2 W4 requires observable decode across all 6 hot lanes')
+                hot_tpot = sorted(hot_vals)[-2]
                 w4_hot_tps = 1000.0 / hot_tpot
                 w4_cold_ttft = median(ttft[6:])
                 w4_cold_e2e = max(req_e2e[6:])
@@ -668,6 +740,22 @@ def _measure(row, p, path):
                     p95_itl_ms=max(req_p95_itl) if req_p95_itl else 0.0,
                     unfinished_count=0,
                 )
+                if len(req_chunk_p95) == len(reqs):
+                    numbers.update(
+                        chunk_p95_ms=max(req_chunk_p95) if req_chunk_p95 else 0.0,
+                        chunk_p99_ms=max(req_chunk_p99) if req_chunk_p99 else 0.0,
+                        first_chunk_tokens_max=max(req_first_chunk_toks) if req_first_chunk_toks else 1,
+                    )
+                if req_quartiles:
+                    numbers['progress_tpot_quartiles_ms'] = [
+                        median(row[idx] for row in req_quartiles) for idx in range(4)
+                    ]
+                if p.natural_eos:
+                    numbers['truncation_rate'] = sum(1 for r in reqs if r['finish_reason'] == 'length') / len(reqs)
+                    numbers['output_tokens_median'] = float(median(lengths))
+                if wave_curve_summary is not None:
+                    numbers.update(wave_curve_summary)
+                    scene_curves[scene].append((sum(lengths), i, wave['decode_curve']))
             if p.workbuddy_v2:
                 numbers.update(
                     cached_tokens_min=min(req_cached),
@@ -687,13 +775,23 @@ def _measure(row, p, path):
     _need(_disjoint(windows), 'timing waves overlap')
     def measured(values):
         present = [value for value in values if value is not None]
-        return median(present) if present else None
-    all_scenes = {scene: {k: measured(w[k] for w in waves) for k in waves[0]} for scene, waves in metrics.items()}
+        if not present:
+            return None
+        if isinstance(present[0], list):
+            return [median(row[idx] for row in present) for idx in range(len(present[0]))]
+        return median(present)
+    all_keys = { scene: sorted({k for w in waves for k in w}) for scene, waves in metrics.items() }
+    all_scenes = {scene: {k: measured(w.get(k) for w in waves) for k in all_keys[scene]} for scene, waves in metrics.items()}
     if p.workbuddy_v2:
         g64k = all_scenes.pop('G64K')
         data = dict(scenes=all_scenes, guardrails={'G64K': g64k}, profiler_enabled=False)
     else:
         data = dict(scenes=all_scenes, profiler_enabled=False)
+    if any(scene_curves.values()):
+        data['decode_concurrency_curves'] = {
+            s: sorted(curves, key=lambda x: (x[0], x[1]))[len(curves) // 2][2]
+            for s, curves in scene_curves.items() if curves
+        }
     _need(all(scene['dev_score'] is not None for scene in data['scenes'].values()), 'no observable decode interval')
     if p.natural_eos:
         data['timing_mode'] = 'natural_eos'

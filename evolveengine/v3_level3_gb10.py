@@ -188,9 +188,11 @@ class Gb10:
                     used_bytes=sum(parsed.values()))
 
     def mappings(self, service, variant, deadline):
-        paths,_ = service.deployment.native_mapping(variant)
+        all_sos = service.deployment.so_hashes() if hasattr(service.deployment, 'so_hashes') else None
+        fallback_paths = None if all_sos is not None else service.deployment.native_mapping(variant)[0]
         start_ns = monotonic_ns()
         observations = []
+        loaded = {}
         pids = self.pids(service.container_id,deadline)
         for pid in sorted(pids):
             need(monotonic()<deadline,'mapping observation exceeded lease')
@@ -200,8 +202,21 @@ class Gb10:
                 with (proc/'maps').open(encoding='utf8') as scan:
                     raw = scan.read(8*1024*1024+1)
                 need(len(raw)<=8*1024*1024,'process maps exceeds observer bound')
-                if not any(line.split(maxsplit=5)[-1] in paths.values() for line in raw.splitlines() if line):
-                    continue
+                if all_sos is not None:
+                    cand_rels = set()
+                    for line in raw.splitlines():
+                        parts = line.split(maxsplit=5)
+                        if len(parts) == 6 and 'x' in parts[1] and parts[5].startswith('/ee-candidate/'):
+                            rel = parts[5].removeprefix('/ee-candidate/')
+                            need(rel in all_sos, 'unregistered executable candidate mapping: ' + rel[:120])
+                            cand_rels.add(rel)
+                    if not cand_rels:
+                        continue
+                    paths = {rel: f'/ee-candidate/{rel}' for rel in sorted(cand_rels)}
+                else:
+                    paths = fallback_paths
+                    if not any(line.split(maxsplit=5)[-1] in paths.values() for line in raw.splitlines() if line):
+                        continue
                 backing = {}
                 def read(address):
                     item = hash_linux_mapping(proc,address)
@@ -211,12 +226,12 @@ class Gb10:
                 need(process_identity(proc)==identity,'service PID identity changed during observation')
             except FileNotFoundError:
                 continue
+            for rel, sha in observed.items():
+                need(loaded.setdefault(rel, sha) == sha, 'inconsistent loaded Native mappings')
             observations.append(dict(pid=pid,process=identity,maps=raw,backing=backing,loaded=observed))
-        need(observations and {o['pid'] for o in observations}<=self.pids(service.container_id,deadline),
+        need(observations and loaded and {o['pid'] for o in observations}<=self.pids(service.container_id,deadline),
              'no stable candidate process mapping was witnessed')
-        first = observations[0]['loaded']
-        need(all(o['loaded']==first for o in observations),'inconsistent loaded Native mappings')
-        return dict(container=service.container_id,loaded=first,observations=observations,
+        return dict(container=service.container_id,loaded=dict(sorted(loaded.items())),observations=observations,
                     start_ns=start_ns,end_ns=monotonic_ns())
 
 

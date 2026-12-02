@@ -47,7 +47,13 @@ def identity(host, service, spec, archive, op, policy, deadline, variant):
     load = host.mappings(service,variant,deadline)
     after = spec.recheck_model(deadline=deadline)
     end = monotonic_ns()
-    expected_hashes = service.deployment.native_mapping(variant)[1]
+    if hasattr(service.deployment, 'so_hashes'):
+        all_sos = service.deployment.so_hashes()
+        need(bool(load['loaded']) and set(load['loaded']) <= set(all_sos),
+             'unexpected or empty loaded Native mapping set')
+        expected_hashes = {k: all_sos[k] for k in sorted(load['loaded'])}
+    else:
+        expected_hashes = service.deployment.native_mapping(variant)[1]
     policy = replace(policy,engine=service.deployment.candidate,weights=before,loaded_artifacts=expected_hashes)
     binding = dict(schema=SCHEMA,operation=op,engine=policy.engine,worker_id=policy.worker_id,boot_id=policy.boot_id,
                    device_uuid=policy.device_uuid,origin=policy.origin,run_id=token_hex(16),service_id=service.container_id,
@@ -83,6 +89,10 @@ def source_bytes(path):
     # The registered observer runs these exact LF bytes on Linux regardless of
     # the controller checkout's Git core.autocrlf setting.
     return Path(path).read_bytes().replace(b'\r\n',b'\n')
+
+
+SCREEN_CAPS = {'W1': 1536, 'W2': 128, 'W3': 1024, 'W4': 1024, 'W5': 1024, 'G64K': 256}
+SCREEN_WARM_WAVES = {'W1': 0, 'W2': 0, 'W3': 1, 'W4': 1, 'W5': 1, 'G64K': 0}
 
 
 class TimingCollector:
@@ -163,18 +173,54 @@ class TimingCollector:
                               replay_protocol=plan.get('replay_protocol'))
         return self.policy.measure_workload_sha256
 
-    def __call__(self, op, service, archive, deadline, *, pair_index=0, stress=False, authenticity_replay=False):
+    def __call__(self, op, service, archive, deadline, *, pair_index=0, stress=False, authenticity_replay=False,
+                 screen=False):
         need(op=='develop_measure','timing collector cannot sign quality or profiling')
+        need(not (screen and (stress or authenticity_replay)), 'incompatible timing collection modes')
         archive.mkdir(mode=0o700)
         operation = archive/op
         operation.mkdir(mode=0o700)
         observer_input = archive/'client-input'
         staged = {**self.files,'workload.json':self.fixed_workload if stress else self.workload}
         script, policy, extra = 'observe_timing.py', self.fixed_policy if stress else self.policy, {}
+        if screen:
+            need(policy.workbuddy_v2 and policy.natural_eos and getattr(self, 'chat_schedule', None) is not None,
+                 'fast screen requires WorkBuddy natural-EOS chat schedule')
+            screen_plan = json.loads(self.workload)
+            screen_scenes = {
+                s: tuple((inp_n, min(out_n, SCREEN_CAPS.get(s, out_n))) for inp_n, out_n in shape)
+                for s, shape in policy.scenes.items()
+            }
+            screen_warm = {
+                s: min((policy.scene_warm_waves or {}).get(s, policy.warm_waves), SCREEN_WARM_WAVES.get(s, 0))
+                for s in policy.scenes
+            }
+            screen_timed = {s: 1 for s in policy.scenes}
+            screen_plan['scenes'] = screen_scenes
+            screen_plan['scene_warm_waves'] = screen_warm
+            screen_plan['scene_timed_waves'] = screen_timed
+            screen_plan['screen_mode'] = True
+            screen_workload = canonical(screen_plan) + b'\n'
+            staged['workload.json'] = screen_workload
+            policy = replace(
+                policy,
+                scenes=screen_scenes,
+                scene_warm_waves=screen_warm,
+                scene_timed_waves=screen_timed,
+                measure_workload_sha256=digest(screen_workload),
+            )
         if self.schedule is not None:
             chat = None if stress else getattr(self, 'chat_schedule', None)
             if chat:
                 inputs, hashes = chat.get(pair_index, replay=authenticity_replay)
+                if screen:
+                    screened_inputs = {}
+                    for s in policy.scenes:
+                        orig_warm = (self.policy.scene_warm_waves or {}).get(s, self.policy.warm_waves)
+                        sw = policy.scene_warm_waves[s]
+                        screened_inputs[s] = inputs[s][:sw] + inputs[s][orig_warm:orig_warm + 1]
+                    inputs = screened_inputs
+                    hashes = input_fingerprints(inputs)
             else:
                 inputs, hashes = self.schedule.get(pair_index)
             if authenticity_replay and not chat:

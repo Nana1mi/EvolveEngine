@@ -20,7 +20,9 @@ from experiments.spark26_gguf.level3 import control_run, node_preflight as node
 from evolveengine.v3_harness import canonical, digest
 from evolveengine.v3_level3_build import BuildReceipt, BuildRequest, FileHash, verify_artifacts
 from evolveengine.v3_level3_collect import write
-from evolveengine.v3_level3_deploy import BF16_WORKBUDDY_64K, BF16_WORKBUDDY_64K_V2, IMMEDIATE_GRAPH_WIRE, launch_args, stage_deployment
+from evolveengine.v3_level3_deploy import (
+    BF16_WORKBUDDY_64K, BF16_WORKBUDDY_64K_V2, BF16_WORKBUDDY_64K_V3, IMMEDIATE_GRAPH_WIRE, launch_args, stage_deployment,
+)
 from evolveengine.v3_level3_evidence import file_sha256, validate_evidence
 
 
@@ -67,7 +69,9 @@ def restore_build(build_file, build_pin, *, contract, e0, backend, registration,
 
 def check_build_compatibility(registration, build_settings):
     unchanged = ('archive','build_image','build_image_id','limits','native_backend_sha256','boot_id','gpu_uuid','lock')
-    node.need(all(registration[key] == build_settings[key] for key in unchanged),
+    reg_gb10 = bool(registration.get('bf16_gb10') or registration.get('launch_profile') == BF16_WORKBUDDY_64K_V3)
+    bld_gb10 = bool(build_settings.get('bf16_gb10') or build_settings.get('launch_profile') == BF16_WORKBUDDY_64K_V3)
+    node.need(all(registration[key] == build_settings[key] for key in unchanged) and reg_gb10 == bld_gb10,
               'replay may change observation/launch profile but requires the same registered build inputs')
 
 
@@ -106,13 +110,13 @@ def run(root, registration, registration_pin, build_file, build_pin, *, build_re
           actions=('develop_quality','develop_measure'),paid_api_calls=0))
     contract,e0,backend,service,exclusive,collectors,*_ = node.setup_baseline(root,registration,registration_pin)
     write(root/'launch-argv.json',dict(profile=service.spec.launch_profile,argv=launch_args(service.spec)))
-    if service.spec.launch_profile in (IMMEDIATE_GRAPH_WIRE, BF16_WORKBUDDY_64K, BF16_WORKBUDDY_64K_V2):
+    if service.spec.launch_profile in (IMMEDIATE_GRAPH_WIRE, BF16_WORKBUDDY_64K, BF16_WORKBUDDY_64K_V2, BF16_WORKBUDDY_64K_V3):
         adapt_graph_delta_quality(collectors['develop_quality'])
     if chat is not None:
         collectors['develop_measure'].enable_natural_eos(chat)
     native,build = restore_build(build_file,build_pin,contract=contract,e0=e0,backend=backend,
                                  registration=build_settings,registration_pin=build_registration_pin)
-    deployment = stage_deployment(native,root/'deployment')
+    deployment = stage_deployment(native,root/'deployment',single_arch_sm100=getattr(backend,'bf16_gb10',False))
     node.need(deployment.identity==build['data']['deployment'],'wheel deployment is not identical to the archived build')
     write(root/'build-link.json',dict(prior_build=build,sha256=build_pin,reused=True))
     receipts, observations = {}, {}

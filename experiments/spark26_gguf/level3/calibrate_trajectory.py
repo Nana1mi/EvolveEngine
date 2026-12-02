@@ -35,7 +35,7 @@ def run(root,settings,registration,pair,pair_pin,prior_path,prior_pin):
     for arm in ('e0a','e0b'):
         native,receipt=replay_e0.restore_build(pair.parent/f'{arm}-develop_build.json',history['build_quality_measure_pins'][arm]['develop_build'],
             contract=contract,e0=e0,backend=backend,registration=prior,registration_pin=prior_pin,arm=arm)
-        deployment=stage_deployment(native,root/(arm+'-deployment'))
+        deployment=stage_deployment(native,root/(arm+'-deployment'),single_arch_sm100=getattr(backend,'bf16_gb10',False))
         q.need(deployment.identity==receipt['data']['deployment'],'archived wheel deployment differs')
         arms[arm]=deployment
     q.need(arms['e0a'].identity!=arms['e0b'].identity,'E0 calibration requires distinct independent builds')

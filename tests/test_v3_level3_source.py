@@ -40,8 +40,7 @@ class ContractTests(unittest.TestCase):
         edits = {PYTHON: 'import triton\n', TRITON: 'def attn(): pass\n',
                  CUDA: '__global__ void optimized() {}\n', CPP: 'int value() { return 1; }\n',
                  HEADER: '#pragma once\n#define SHARED 1\n', CMAKE: 'project(optimized)\n'}
-        args = {'files': edits, 'deleted': [OLD], 'build_args': {'jobs': 8,
-                'cuda_architectures': ['100a'], 'cuda_fast_math': False, 'build_type': 'Release'}}
+        args = {'files': edits, 'deleted': [OLD], 'build_args': {'jobs': 8, 'build_type': 'Release'}}
         engine = self.contract.from_args(args)
         self.assertIsInstance(engine, Engine)
         wire = self.contract.to_args(engine)

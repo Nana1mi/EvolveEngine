@@ -11,21 +11,30 @@ from statistics import mean, stdev
 
 from .schema import canonical, digest as object_digest
 from .v3_level3_scoring import (
-    GUARDRAIL_KEYS, MIN_PAIRS, P95_ITL_RELAXED_FLOOR, PRECISION_TARGET,
-    T95_DF5, WORKBUDDY_V2_PRIMARY_SCENES, WORKBUDDY_V2_VERSION,
-    weighted_score, weights_for,
+    CHUNK_P95_RELAXED_FLOOR, CONFIRM_PAIRS_V3, GUARDRAIL_KEYS, GUARDRAIL_KEYS_V3, MIN_PAIRS,
+    P95_ITL_RELAXED_FLOOR, PRECISION_TARGET, T95_DF5, WORKBUDDY_MULTI_VERSIONS,
+    WORKBUDDY_V2_PRIMARY_SCENES, WORKBUDDY_V2_VERSION, WORKBUDDY_V3_VERSION, WORKBUDDY_V3_VERSIONS,
+    guardrails_for, weighted_score, weights_for,
 )
 
+ALL_GUARDRAIL_KEYS = tuple(dict.fromkeys((*GUARDRAIL_KEYS, *GUARDRAIL_KEYS_V3)))
 SCENES = ('W1', 'W2', 'W3', 'W4')
 ALL_SCENES = ('W1', 'W2', 'W3', 'W4', 'W5')
 ALL_RATIO_KEYS = ('W1', 'W2', 'W3', 'W4', 'W4_hot', 'W4_cold', 'W5')
 METRICS = (
     'output_toks_per_s', 'tpot_ms', 'ttft_ms', 'e2e_ms', 'dev_score',
-    'share_ge_40_tps', 'share_ge_50_tps', 'p95_itl_ms', 'unfinished_count',
+    'share_ge_40_tps', 'share_ge_50_tps', 'p95_itl_ms', 'chunk_p95_ms', 'chunk_p99_ms',
+    'first_chunk_tokens_max', 'unfinished_count',
     'cached_tokens_min', 'cached_tokens_mean',
-    'w4_hot_decode_tps', 'w4_cold_ttft_ms', 'w4_cold_e2e_ms', 'hot_cached_tokens_min',
+    'w4_hot_decode_tps', 'w4_cold_ttft_ms', 'w4_cold_e2e_ms', 'w4_cold_normalized_e2e_ms',
+    'w4_cold_tpot_ms', 'hot_cached_tokens_min',
+    'active_decode_mean', 'full_batch_per_lane_tps', 'tail_batch_per_lane_tps',
+    'truncation_rate', 'output_tokens_median',
 )
-G64K_METRICS = ('ttft_ms', 'decode_tokens_per_s', 'tpot_ms', 'e2e_ms', 'unfinished_count', 'cached_tokens_min')
+G64K_METRICS = (
+    'ttft_ms', 'decode_tokens_per_s', 'tpot_ms', 'e2e_ms', 'unfinished_count', 'cached_tokens_min',
+    'active_decode_mean', 'full_batch_per_lane_tps', 'truncation_rate', 'output_tokens_median',
+)
 WORKER_OPS = frozenset('develop_build develop_quality develop_measure develop_profile develop_diagnostic'.split())
 STATUSES = frozenset('''built valid observed violation insufficient_evidence build_failed
     cleanup_uncertain timeout timed_out uncertain completed_non_scoring incomplete_non_scoring
@@ -40,7 +49,8 @@ STATUSES = frozenset('''built valid observed violation insufficient_evidence bui
     exhausted consecutive_failures lease_overrun wall_clock resource_exhausted
     repeated_failure_paused infrastructure_repair worker_fault operator_pause operator_pause_after_segment unplanned_outage
     context_generation_window network_failure guest_failure worker_failure worker_uncertain
-    eligible regression inconclusive needs_repeats needs_balanced_order reference'''.split())
+    eligible regression inconclusive needs_repeats needs_balanced_order reference
+    provisional_needs_confirmation provisional_needs_cold_confirmation needs_authenticity_replay'''.split())
 FAILURES = STATUSES & frozenset('''violation insufficient_evidence build_failed cleanup_uncertain
     timeout timed_out uncertain output_replay_mismatch timed_output_mismatch workload_drift
     incomplete_non_scoring insufficient_budget generation_truncated length upstream_transport
@@ -53,12 +63,13 @@ LONG_CTX_CASES = frozenset(('long_context_logprob_16k_64k',))
 OPAQUE_QUALITY_CASES = ('numeric_32', 'natural_eos_4', 'long_context_logprob_16k_64k')
 CASES = REPLAY_CASES | {'sampling_three_bin'} | LONG_CTX_CASES
 TOOLS = frozenset('''read write edit bash grep find ls ee_rpc
-    develop_build develop_quality develop_measure develop_profile develop_diagnostic develop_stress
+    develop_build develop_quality develop_screen develop_measure develop_profile develop_diagnostic develop_stress
     diagnostic_submit confirm_performance confirm_cold_build submit_job job_status job_cancel
     candidate_submit harness_submit harness_activate harness_status harness_asset_save
-    harness_asset_put harness_asset_read harness_asset_restore dependency_fetch
+    harness_asset_put harness_asset_read harness_asset_restore dependency_fetch asset_fetch python_syntax_check
     artifact_query checkpoint_save save_checkpoint continue_session finish_exploration facts
-    research_search research_read research_fetch research_reuse deliver handoff'''.split())
+    history_list history_search history_read engine_diff history_artifact_read
+    research_search research_read research_fetch research_paper research_repo research_reuse deliver handoff'''.split())
 CONTINUATIONS = frozenset(('initial', 'ordinary', 'recovery', 'stopped', 'delivered', 'nominated'))
 PINS = re.compile(r'[0-9a-f]{64}\Z')
 RUN_ID = re.compile(r'[a-z0-9][a-z0-9_-]{0,47}\Z')
@@ -148,7 +159,7 @@ def ratios(value):
 
 def guardrail_ratios_proj(value):
     v = mapping(value)
-    out = {k: x for k in GUARDRAIL_KEYS if (x := num(v.get(k))) is not None}
+    out = {k: x for k in ALL_GUARDRAIL_KEYS if (x := num(v.get(k))) is not None}
     return out or None
 
 
@@ -202,7 +213,7 @@ def scoring_policy_proj(raw):
     sf = {k: v for k, raw_v in mapping(cfg.get('scene_floors')).items()
           if k in ALL_RATIO_KEYS and (v := num(raw_v)) is not None}
     gf = {k: v for k, raw_v in mapping(cfg.get('guardrail_floors')).items()
-          if k in GUARDRAIL_KEYS and (v := num(raw_v)) is not None}
+          if k in ALL_GUARDRAIL_KEYS and (v := num(raw_v)) is not None}
     pt = {k: v for k, raw_v in mapping(cfg.get('scene_precision_targets')).items()
           if k in ALL_RATIO_KEYS and (v := num(raw_v)) is not None}
     sla = [v for raw_v in (cfg.get('sla_targets_tps') or []) if (v := num(raw_v)) is not None]
@@ -310,7 +321,7 @@ def journal(path):
             except (ValueError, RecursionError):
                 doc = {}
             rows.append((ordinal, key, doc))
-            address = pin(doc.get('result_object')) if doc.get('operation') == 'worker_settled' else None
+            address = pin(doc.get('result_object')) if doc.get('operation') in ('worker_settled', 'frozen_e0_registered') else None
             if not address or address in objects:
                 continue
             saved = db.execute('SELECT content FROM objects WHERE id=? AND kind=? AND length(content)<=?',
@@ -351,7 +362,8 @@ def compute_build_summaries(points, scoring_cfg):
         return []
     policy = mapping(scoring_cfg)
     version = policy.get('version')
-    wb_v2 = version == WORKBUDDY_V2_VERSION
+    wb_v2 = version in WORKBUDDY_MULTI_VERSIONS
+    g_keys = guardrails_for(version) if wb_v2 else ALL_GUARDRAIL_KEYS
     weights = policy.get('weight_percent') or (weights_for(version) if version else None)
     floors = mapping(policy.get('scene_floors'))
     g_floors = mapping(policy.get('guardrail_floors'))
@@ -390,7 +402,7 @@ def compute_build_summaries(points, scoring_cfg):
             logs = [log(v) for v in vals]
             center = mean(logs)
             scene_ratios[k] = exp(center)
-            if len(logs) >= min_pairs:
+            if len(logs) >= MIN_PAIRS:
                 half = T95_DF5 * stdev(logs) / sqrt(len(logs))
                 lo, hi = exp(center - half), exp(center + half)
                 intervals[k] = [lo, hi]
@@ -401,14 +413,31 @@ def compute_build_summaries(points, scoring_cfg):
                         below_floor.append(k)
                     elif lo < fl or (k in primary_scenes and half > log(target)):
                         uncertain.append(k)
+            elif version in WORKBUDDY_V3_VERSIONS and len(logs) >= CONFIRM_PAIRS_V3:
+                lo, hi = exp(min(logs)), exp(max(logs))
+                intervals[k] = [lo, hi]
+                fl = floors.get(k)
+                target = prec_targets.get(k, PRECISION_TARGET)
+                if fl is not None:
+                    if exp(center) < fl:
+                        below_floor.append(k)
+                    elif lo < fl * exp(-0.015) or (k in primary_scenes and (max(logs) - min(logs)) / 2.0 > log(target) * 1.6):
+                        uncertain.append(k)
+            elif version in WORKBUDDY_V3_VERSIONS and len(logs) == 1:
+                fl = floors.get(k)
+                if fl is not None and exp(center) < fl:
+                    below_floor.append(k)
 
         g_ratios = {}
         g_intervals = {}
         unfinished_any = any((pt.get('unfinished_count') or 0) > 0 for pt in valid_pts)
+        w4_unobs_any = any(bool(pt.get('w4_cold_e2e_unobservable')) for pt in valid_pts)
         if wb_v2 or any(pt.get('guardrail_ratios') for pt in valid_pts):
             if unfinished_any:
                 below_floor.append('unfinished_count')
-            for gk in GUARDRAIL_KEYS:
+            if w4_unobs_any:
+                below_floor.append('w4_cold_e2e_unobservable')
+            for gk in g_keys:
                 vals = [pt['guardrail_ratios'][gk] for pt in valid_pts
                         if isinstance(pt.get('guardrail_ratios'), dict) and (pt['guardrail_ratios'].get(gk) or 0) > 0]
                 if not vals:
@@ -416,16 +445,33 @@ def compute_build_summaries(points, scoring_cfg):
                 logs = [log(v) for v in vals]
                 center = mean(logs)
                 g_ratios[gk] = exp(center)
-                if len(logs) >= min_pairs:
+                if len(logs) >= MIN_PAIRS:
                     half = T95_DF5 * stdev(logs) / sqrt(len(logs))
                     lo, hi = exp(center - half), exp(center + half)
                     g_intervals[gk] = [lo, hi]
-                    fl = g_floors.get(gk, P95_ITL_RELAXED_FLOOR if gk == 'p95_itl' else None)
+                    default_fl = (P95_ITL_RELAXED_FLOOR if gk == 'p95_itl'
+                                  else CHUNK_P95_RELAXED_FLOOR if gk == 'chunk_p95' else None)
+                    fl = g_floors.get(gk, default_fl)
                     if fl is not None:
                         if hi < fl:
                             below_floor.append(gk)
                         elif lo < fl:
                             uncertain.append(gk)
+                elif version in WORKBUDDY_V3_VERSIONS and len(logs) >= CONFIRM_PAIRS_V3:
+                    lo, hi = exp(min(logs)), exp(max(logs))
+                    g_intervals[gk] = [lo, hi]
+                    default_fl = CHUNK_P95_RELAXED_FLOOR if gk == 'chunk_p95' else None
+                    fl = g_floors.get(gk, default_fl)
+                    if fl is not None:
+                        if exp(center) < fl:
+                            below_floor.append(gk)
+                        elif lo < fl * exp(-0.025):
+                            uncertain.append(gk)
+                elif version in WORKBUDDY_V3_VERSIONS and len(logs) == 1:
+                    default_fl = CHUNK_P95_RELAXED_FLOOR if gk == 'chunk_p95' else None
+                    fl = g_floors.get(gk, default_fl)
+                    if fl is not None and exp(center) < fl:
+                        below_floor.append(gk)
 
         agg = None
         if weights and set(scene_ratios) == set(weights):
@@ -433,8 +479,10 @@ def compute_build_summaries(points, scoring_cfg):
         elif scene_ratios:
             agg = exp(sum(log(v) for v in scene_ratios.values()) / len(scene_ratios))
 
-        if count < min_pairs:
-            st = 'needs_repeats'
+        if below_floor and version in WORKBUDDY_V3_VERSIONS:
+            st = 'regression'
+        elif count < min_pairs:
+            st = 'provisional_needs_confirmation' if version in WORKBUDDY_V3_VERSIONS else 'needs_repeats'
         elif below_floor:
             st = 'regression'
         elif uncertain:
@@ -609,6 +657,15 @@ def local_run(root, run_id):
                 out['resources']['unresolved_node_ms'] = out['resources'].get('unresolved_node_ms', 0) + pending[3]
                 node_known = False
             pending, reserved = None, 0
+        elif op == 'frozen_e0_registered':
+            receipt = pin(row.get('evidence'))
+            result = objects.get(pin(row.get('result_object')), {})
+            typ, state, eng = result.get('operation'), status(result.get('status')), pin(result.get('engine'))
+            if receipt and receipt == pin(result.get('evidence')) and typ == 'develop_measure' and state == 'observed' and eng == engine:
+                data = mapping(result.get('data'))
+                ref_ev = event(identity, 'reference', 'verified', engine=eng, evidence=receipt,
+                               pair=num(data.get('measurement_pair')), status='reference')
+                measured[receipt] = (ref_ev, metrics(data.get('scenes')), guardrails_proj(data.get('guardrails')), {})
         elif op == 'development_reference':
             ref = pin(row.get('evidence'))
             if ref in measured and measured[ref][0]['engine'] == engine:
@@ -639,6 +696,8 @@ def local_run(root, run_id):
                         point['reference_guardrails'] = base_guardrails
                     if unfinished is not None:
                         point['unfinished_count'] = int(unfinished)
+                    if row.get('w4_cold_e2e_unobservable'):
+                        point['w4_cold_e2e_unobservable'] = True
                     out['points'].append(point)
                     comparison[receipt] = point
                     e = event(identity, 'comparison', 'verified', engine=engine, evidence=receipt, point_id=receipt,
@@ -649,6 +708,10 @@ def local_run(root, run_id):
                       wall_ms=measured[evidence][3].get('wall_ms') if evidence in measured else None)
         elif op in ('checkpoint_saved', 'checkpoint_imported', 'checkpoint_import_refused'):
             e = event(identity, op, engine=engine, evidence=pin(row.get('checkpoint')), failure=op.endswith('refused'))
+        elif op == 'external_protocol_change_notice':
+            e = event(identity, 'external_protocol_change_notice', 'verified', evidence=pin(row.get('notice_sha256')), status='admitted')
+        elif op == 'external_infrastructure_update':
+            e = event(identity, 'external_infrastructure_update', 'verified', evidence=pin(row.get('update_sha256')), status='admitted')
         elif op in ('research_search', 'research_fetch', 'research_read', 'research_reuse'):
             e = event(identity, 'research', operation=op, evidence=pin(row.get('response_sha256') or row.get('receipt')),
                       request=pin(row.get('request_sha256')), bytes=num(row.get('response_bytes')), cost_rmb=num(row.get('charge_rmb')))

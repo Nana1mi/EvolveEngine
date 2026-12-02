@@ -17,7 +17,7 @@ from .v3_level3_workload import EXTENDED_PAIRS, MAX_PAIRS
 SCHEMA = 'level3-native-worker-channel-v1'
 HEADER = Struct('>I')
 REQUEST = 64 << 20
-REPLY = 128 << 10
+REPLY = 2 << 20
 
 
 class WorkerChannelError(RuntimeError):
@@ -123,6 +123,22 @@ def serve(source, sink, contract, worker, registration, lease, *, e0_only=False,
                 except (ValueError,TypeError,OSError) as exc:
                     # Invalid Agent page input does not invalidate a scoring receipt.
                     response = dict(seq=seq,kind='artifact_page',error=type(exc).__name__)
+            elif op == 'asset_check':
+                need(set(frame) == {'identity'} and _digest(frame['identity']), 'invalid asset_check envelope')
+                store = getattr(worker, 'asset_store', None)
+                has_blob = bool(store is not None and store.has_blob(frame['identity'], need_sidecar=False))
+                has_sidecar = bool(store is not None and store.has_blob(frame['identity'], need_sidecar=True))
+                response = dict(seq=seq, kind='asset_checked', has_blob=has_blob, has_sidecar=has_sidecar)
+            elif op == 'asset_put':
+                need({'identity', 'size', 'offset', 'data_b64'} <= set(frame) <= {'identity', 'size', 'offset', 'data_b64', 'sidecar'}
+                     and _digest(frame['identity']) and type(frame['size']) is int and type(frame['offset']) is int
+                     and type(frame['data_b64']) is str, 'invalid asset_put envelope')
+                store = getattr(worker, 'asset_store', None)
+                need(store is not None, 'Worker asset store unavailable')
+                with monitor():
+                    status = store.put_chunk(frame['identity'], frame['size'], frame['offset'],
+                                             frame['data_b64'], frame.get('sidecar'))
+                response = dict(seq=seq, kind='asset_saved', status=status)
             elif op=='verify':
                 need(set(frame)=={'evidence','receipt_sha256'} and _digest(frame['evidence']) and
                      _digest(frame['receipt_sha256']),'invalid verification request')
@@ -133,6 +149,7 @@ def serve(source, sink, contract, worker, registration, lease, *, e0_only=False,
                 failed_verification = not ok
             else:
                 source_text = pair_index = workload = None
+                verify_replay = True
                 if op in ('run', 'independent_build'):
                     need(set(frame)=={'operation','engine','candidate','parent_build','cap_ms'},
                          'invalid Worker operation request')
@@ -144,13 +161,20 @@ def serve(source, sink, contract, worker, registration, lease, *, e0_only=False,
                     from .v3_level3_sampling import challenge
                     need(set(frame)=={'operation','engine','candidate','parent_build','cap_ms','challenge'} and frame['operation']=='develop_quality','invalid sampling envelope')
                     challenge(frame['challenge']); operation='develop_quality'
-                elif op in ('measure', 'stress'):
-                    need(set(frame)=={'operation','engine','candidate','parent_build','cap_ms','pair_index'} and
-                         frame['operation']=='develop_measure' and type(frame['pair_index']) is int and
+                elif op in ('measure', 'stress', 'screen'):
+                    base_keys = {'operation','engine','candidate','parent_build','cap_ms','pair_index'}
+                    if op == 'measure':
+                        need(set(frame) in (base_keys, base_keys | {'verify_replay'}),
+                             'invalid Worker timing request')
+                        verify_replay = frame.get('verify_replay', True)
+                        need(type(verify_replay) is bool, 'invalid Worker verify_replay flag')
+                    else:
+                        need(set(frame) == base_keys, 'invalid Worker timing request')
+                    need(frame['operation']=='develop_measure' and type(frame['pair_index']) is int and
                          0 <= frame['pair_index'] < (EXTENDED_PAIRS if jobs is None else MAX_PAIRS),
                          'invalid Worker timing request')
-                    need(op != 'stress' or jobs is None and 'develop_profile' in limits,
-                         'stress operation requires objective engineering scope')
+                    need(op not in ('stress', 'screen') or jobs is None and 'develop_profile' in limits,
+                         f'{op} operation requires objective engineering scope')
                     operation, pair_index = frame['operation'], frame['pair_index']
                 elif op == 'diagnose':
                     need(set(frame)=={'operation','engine','candidate','parent_build','cap_ms','source'}
@@ -194,7 +218,11 @@ def serve(source, sink, contract, worker, registration, lease, *, e0_only=False,
                     elif op=='sampling':
                         result=worker.sampling(candidate,build,cap,frame['challenge'])
                     elif op == 'measure':
-                        result = worker.measure(candidate,build,cap,pair_index)
+                        result = (worker.measure(candidate,build,cap,pair_index)
+                                  if verify_replay
+                                  else worker.measure(candidate,build,cap,pair_index,verify_replay=False))
+                    elif op == 'screen':
+                        result = worker.screen(candidate,build,cap,pair_index)
                     elif op == 'stress':
                         result = worker.stress(candidate,build,cap,pair_index)
                     elif op == 'profile':
@@ -325,16 +353,21 @@ class WorkerClient:
             self._stopped = True
             raise
 
-    def measure(self, engine, build, cap, pair_index):
-        return self._timing('measure', engine, build, cap, pair_index)
+    def measure(self, engine, build, cap, pair_index, *, verify_replay=True):
+        extra = {} if verify_replay else {'verify_replay': False}
+        return self._timing('measure', engine, build, cap, pair_index, **extra)
+
+    def screen(self, engine, build, cap, pair_index=1):
+        return self._timing('screen', engine, build, cap, pair_index)
 
     def stress(self, engine, build, cap, pair_index):
         return self._timing('stress', engine, build, cap, pair_index)
 
-    def _timing(self, kind, engine, build, cap, pair_index):
+    def _timing(self, kind, engine, build, cap, pair_index, **extra):
         parent = build.evidence
         row = self._call(kind,'result',max(30,cap/1000+15),operation='develop_measure',engine=engine.digest,
-                         candidate=self._contract.to_args(engine),parent_build=parent,cap_ms=cap,pair_index=pair_index)
+                         candidate=self._contract.to_args(engine),parent_build=parent,cap_ms=cap,
+                         pair_index=pair_index,**extra)
         try:
             need(set(row)=={'result'},'invalid Worker timing envelope')
             result = WorkerResult(**row['result'])
@@ -366,6 +399,38 @@ class WorkerClient:
         result = WorkerResult(**row['result'])
         _check_result(result,engine.digest,'develop_profile',parent,cap)
         return result
+
+    def sync_asset_blob(self, identity, blob_path, sidecar=None):
+        from base64 import b64encode
+        from .v3_level3_assets import SYNC_CHUNK_BYTES
+        size = blob_path.stat().st_size
+        checked = self._call('asset_check', 'asset_checked', 60, identity=identity)
+        if checked.get('has_blob') and (sidecar is None or checked.get('has_sidecar')):
+            return
+        if checked.get('has_blob') and sidecar is not None:
+            saved = self._call('asset_put', 'asset_saved', 60, identity=identity, size=size,
+                               offset=size, data_b64='', sidecar=sidecar)
+            need(saved.get('status', {}).get('committed') is True, 'failed to attach Worker asset sidecar')
+            return
+        offset = 0
+        with blob_path.open('rb') as stream:
+            while offset < size:
+                chunk = stream.read(SYNC_CHUNK_BYTES)
+                need(bool(chunk), 'unexpected EOF syncing asset blob to Worker')
+                next_off = offset + len(chunk)
+                payload = dict(
+                    identity=identity,
+                    size=size,
+                    offset=offset,
+                    data_b64=b64encode(chunk).decode('ascii'),
+                )
+                if next_off == size and sidecar is not None:
+                    payload['sidecar'] = sidecar
+                saved = self._call('asset_put', 'asset_saved', 180, **payload)
+                status = saved.get('status') or {}
+                need(status.get('next_offset') == next_off, 'Worker asset chunk offset mismatch')
+                offset = next_off
+        need(status.get('committed') is True, 'Worker asset upload did not commit')
 
     def artifact_query(self, view, identity=None, offset=0, limit=None):
         query = dict(view=view,identity=identity,offset=offset,limit=limit)

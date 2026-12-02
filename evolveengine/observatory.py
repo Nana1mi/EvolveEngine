@@ -1,5 +1,6 @@
 """Run the loopback-only, read-only EvolveEngine RSI Observatory."""
 import argparse
+import gzip
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -263,7 +264,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def setup(self):
         super().setup()
-        self.connection.settimeout(12)
+        self.connection.settimeout(30)
 
     def handle(self):
         try:
@@ -275,10 +276,13 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass  # No query strings, browser headers, or run identifiers in logs.
 
-    def response_headers(self, code, kind, *, size=None, cache='no-store'):
+    def response_headers(self, code, kind, *, size=None, cache='no-store', encoding=None):
         self.send_response(code)
         self.send_header('Content-Type', kind)
         self.send_header('Cache-Control', cache)
+        if encoding:
+            self.send_header('Content-Encoding', encoding)
+            self.send_header('Vary', 'Accept-Encoding')
         if self.headers.get('Content-Length', '0') != '0' or self.headers.get('Transfer-Encoding'):
             self.send_header('Connection', 'close')
             self.close_connection = True
@@ -288,7 +292,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Content-Length', str(size))
 
     def respond(self, body, kind='application/json; charset=utf-8', code=200, cache='no-store'):
-        self.response_headers(code, kind, size=len(body), cache=cache)
+        encoding = None
+        if len(body) >= 1024 and 'gzip' in (self.headers.get('Accept-Encoding') or '').lower():
+            body = gzip.compress(body, compresslevel=5)
+            encoding = 'gzip'
+        self.response_headers(code, kind, size=len(body), cache=cache, encoding=encoding)
         self.end_headers()
         if self.command != 'HEAD':
             self.wfile.write(body)
@@ -316,11 +324,33 @@ class Handler(BaseHTTPRequestHandler):
             origins = {viewer}
         if host not in hosts or (origin is not None and origin not in origins):
             return self.fail(403)
-        if self.headers_in('Sec-Fetch-Site') in {'cross-site', 'same-site'}:
+        raw_path = self.path.split('?', 1)[0]
+        is_viewer_top_doc = (
+            bool(viewer) and host == urlsplit(viewer).netloc
+            and raw_path == '/' and self.command in {'GET', 'HEAD'}
+            and self.headers_in('Sec-Fetch-Mode') == 'navigate'
+            and self.headers_in('Sec-Fetch-Dest') == 'document'
+        )
+        if self.headers_in('Sec-Fetch-Site') in {'cross-site', 'same-site'} and not is_viewer_top_doc:
             return self.fail(403)
-        if (self.command not in {'GET', 'HEAD'} or self.headers_in('Transfer-Encoding')
-                or self.headers.get('Content-Length', '0') != '0'):
+        te = (self.headers_in('Transfer-Encoding') or '').strip().lower()
+        cl = (self.headers.get('Content-Length') or '0').strip()
+        if self.command not in {'GET', 'HEAD'} or (cl not in {'', '0'}):
             return self.fail(405)
+        if te:
+            # Reverse proxies (e.g., cloudflared HTTP/2->HTTP/1.1) may attach Transfer-Encoding: chunked
+            # with a 0-byte body on GET/HEAD; accept ONLY an exact empty terminator chunk.
+            if te != 'chunked' or not viewer:
+                return self.fail(405)
+            try:
+                first = self.rfile.readline(16)
+                if first not in {b'0\r\n', b'0\n'}:
+                    return self.fail(405)
+                trailer = self.rfile.readline(16)
+                if trailer not in {b'\r\n', b'\n'}:
+                    return self.fail(405)
+            except OSError:
+                return self.fail(405)
         url = urlsplit(self.path)
         if url.scheme or url.netloc:
             return self.fail(404)
@@ -409,10 +439,16 @@ class Handler(BaseHTTPRequestHandler):
     def stream(self, name):
         if not self.server.stream_slots.acquire(blocking=False):
             return self.fail(503)
+        def write_chunk(chunk: bytes):
+            if chunk:
+                self.wfile.write(f'{len(chunk):x}\r\n'.encode('ascii') + chunk + b'\r\n')
+                self.wfile.flush()
         try:
             self.send_response(200)
             self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
             self.send_header('Cache-Control', 'no-store')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.send_header('X-Accel-Buffering', 'no')
             self.send_header('Connection', 'close')
             for key, value in HEADERS.items():
                 self.send_header(key, value)
@@ -420,16 +456,17 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             seen = self.headers_in('Last-Event-ID')
             start = monotonic()
-            self.wfile.write(b'retry: 2000\n\n')
+            write_chunk(b'retry: 2000\n\n')
             while not self.server.closing.is_set() and monotonic() - start < SSE_TIMEOUT:
                 revision, body = self.server.store.snapshot(name)
                 if revision != seen:
-                    self.wfile.write(b'id: '+revision.encode('ascii')+b'\nevent: snapshot\ndata: '+body+b'\n\n')
+                    write_chunk(b'id: '+revision.encode('ascii')+b'\nevent: snapshot\ndata: '+body+b'\n\n')
                     seen = revision
                 else:
-                    self.wfile.write(b': unchanged\n\n')
-                self.wfile.flush()
+                    write_chunk(b': unchanged\n\n')
                 self.server.closing.wait(POLL)
+            self.wfile.write(b'0\r\n\r\n')
+            self.wfile.flush()
         finally:
             self.server.stream_slots.release()
 

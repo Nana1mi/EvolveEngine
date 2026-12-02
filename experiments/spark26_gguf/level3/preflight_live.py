@@ -4,9 +4,10 @@ from dataclasses import asdict
 from pathlib import Path
 import os
 
-from pi_runtime import PI, cfg, profile_and_runtime
+from pi_runtime import active_pi_images, cfg, profile_and_runtime
 from evolveengine.deepseek import Provider
 from evolveengine.v3_harness import Snapshot, canonical
+from evolveengine.v3_level3_assets import default_state_dir
 from evolveengine.v3_level3_guest import sandbox
 from evolveengine.v3_level3_run import EMPTY
 from evolveengine.v3_level3_source import SourceContract
@@ -28,7 +29,10 @@ def verify(output):
     fingerprint = cfg.narrow.FINGERPRINT
     provider = Provider('https://api.deepseek.com', 'deepseek-flash', 'DEEPSEEK_API_KEY',
                         'DeepSeek-V4.1-Flash', LIMITS.per_turn_output, fingerprint=fingerprint)
-    counter = cfg.narrow.PublicPromptCounter(Path(os.environ['LOCALAPPDATA'])/'EvolveEngine/deepseek-flash-1017-08c8657f-offline')
+    tok_dir = Path(os.environ['EE_TOKENIZER_DIR']) if os.environ.get('EE_TOKENIZER_DIR') else (
+        default_state_dir() / 'deepseek-flash-1017-08c8657f-offline'
+    )
+    counter = cfg.narrow.PublicPromptCounter(tok_dir)
     budget = cfg.ApiCostBudget(cfg.cost_cap(COST_RMB))
     profile, runtime = profile_and_runtime(LIMITS, SYSTEM, TOOLS)
     source = SourceContract({'facts.txt':b'The local fixture number is 47.\n'})
@@ -50,7 +54,7 @@ def verify(output):
         lease = cfg.ExplorationLease(LIMITS, cfg.provider_transport(provider, 45), counter,
                                      conf['model']['context_window'], output/'model-attempts',
                                      api_cost=budget, model_socket_idle_seconds=60)
-        guest = sandbox(PI, source, engine, h0, runtime, profile, SYSTEM, PROMPT, Gateway(lease, rpc),
+        guest = sandbox(active_pi_images(), source, engine, h0, runtime, profile, SYSTEM, PROMPT, Gateway(lease, rpc),
                         seconds=LIMITS.wall_ms//1000, tools=TOOLS)
         result['session'] = guest
         cfg.p3.need(guest['pi_exit'] == 0 and not guest['pi_errors'] and not guest['transport_fault']

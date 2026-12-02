@@ -40,10 +40,17 @@ def identifier(s):
     return s
 
 
+def _short(s, limit=48):
+    text = str(s)
+    return text if len(text) <= limit else text[:limit - 3] + '...'
+
+
 def relative(s):
-    require(type(s) is str and 1<=len(s)<=240 and '\\' not in s, 'invalid Harness path')
+    require(type(s) is str and 1<=len(s)<=240 and '\\' not in s,
+            f"invalid Harness path {_short(s)!r}: use relative POSIX paths under /scratch/harness without leading '/' or backslashes")
     parts=s.split('/')
-    require(1<=len(parts)<=12 and all(PART.fullmatch(x) and not x.endswith('.') and x.split('.')[0].lower() not in RESERVED for x in parts),'invalid Harness path components')
+    require(1<=len(parts)<=12 and all(PART.fullmatch(x) and not x.endswith('.') and x.split('.')[0].lower() not in RESERVED for x in parts),
+            f"invalid Harness path {_short(s)!r}: use relative POSIX path segments without leading '/', '..', empty segments, or reserved names")
     return PurePosixPath(*parts)
 
 
@@ -58,16 +65,24 @@ def runtime_lock(lock):
 
 def layout(entries, all_files):
     allowed={'prompts','skills','extensions','workflows','memory'}
-    require(isinstance(entries,Mapping) and set(entries)==allowed,'incomplete Harness load layout')
+    require(isinstance(entries,Mapping) and set(entries)==allowed,
+            'invalid Harness load layout: load must be an object with exact keys {prompts, skills, extensions, workflows, memory} (lists of relative paths from paths; omit deps/ from load)')
     selected={}
     for category, seq in entries.items():
-        require(isinstance(seq,(tuple,list)) and all(type(x) is str for x in seq) and len(set(seq))==len(seq),'layout entries must be ordered and unique')
+        require(isinstance(seq,(tuple,list)) and all(type(x) is str for x in seq) and len(set(seq))==len(seq),
+                f'invalid Harness load.{category}: must be an ordered, duplicate-free list of relative file paths')
         out=[]
         for path in seq:
-            p=relative(path); require(path in all_files,'uninstalled Harness entry')
-            require(p.parts[0]==category and len(p.parts)>=2,'Harness entry outside its category')
-            if category=='extensions':require(p.suffix in ('.mjs','.js','.ts'),'invalid extension entry')
-            if category in ('prompts','skills','memory'):require(p.suffix in ('.md','.txt'),'expected text entry')
+            p=relative(path)
+            require(path in all_files, f"Harness load.{category} entry '{_short(path)}' is not in submitted paths")
+            require(p.parts[0]==category and len(p.parts)>=2,
+                    f"Harness load.{category} entry '{_short(path)}' must be a file under '{category}/'")
+            if category=='extensions':
+                require(p.suffix in ('.mjs','.js','.ts'),
+                        f"invalid Harness extensions entry '{_short(path)}': must end in .mjs, .js, or .ts")
+            if category in ('prompts','skills','memory'):
+                require(p.suffix in ('.md','.txt'),
+                        f"invalid Harness {category} entry '{_short(path)}': must end in .md or .txt (.md with YAML frontmatter description: for skills)")
             out.append(path)
         selected[category]=out
     return selected
@@ -84,11 +99,13 @@ class Snapshot:
 
     @classmethod
     def make(cls, files, order, runtime):
-        require(isinstance(files,Mapping) and len(files)<=MAX_FILES,'invalid file inventory')
+        require(isinstance(files,Mapping) and len(files)<=MAX_FILES,
+                f'invalid Harness file inventory: expected at most {MAX_FILES} files')
         checked={}; case={}; total=0
         for path, contents in files.items():
             p=relative(path)
-            require(p.parts[0] in {'prompts','skills','extensions','workflows','memory','deps'},'unsupported top-level Harness path')
+            require(p.parts[0] in {'prompts','skills','extensions','workflows','memory','deps'} and len(p.parts)>=2,
+                    f"unsupported top-level Harness path '{_short(path)}': use prompts/, skills/, extensions/, workflows/, memory/, or deps/ under /scratch/harness (not diagnostics/)")
             for j in range(1,len(p.parts)+1):
                 prefix='/'.join(p.parts[:j]); old=case.setdefault(prefix.casefold(),prefix)
                 require(prefix==old,'case-colliding Harness paths')

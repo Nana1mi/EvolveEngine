@@ -77,10 +77,17 @@ class TrajectoryCollector:
         proof=json.loads((root/'trajectory.json').read_bytes()); bind=proof['binding']
         role='candidate' if jobs is None else 'teacher'
         p=self.quality.policy
+        if hasattr(deployment, 'so_hashes'):
+            all_sos = deployment.so_hashes()
+            loaded_ok = (type(proof.get('loaded')) is dict and bool(proof['loaded'])
+                         and set(proof['loaded']) <= set(all_sos)
+                         and proof['loaded'] == {k: all_sos[k] for k in proof['loaded']})
+        else:
+            loaded_ok = proof['loaded'] == deployment.native_mapping(self.quality.variant)[1]
         need((proof['role'],proof['protocol'],proof['code'],proof['deployment'])==(role,contract.VERSION,self.code,deployment.identity)
              and (bind['engine'],bind['boot_id'],bind['device_uuid'],bind['worker_id'],bind['origin'])==
              (deployment.candidate,p.boot_id,p.device_uuid,p.worker_id,'hardware_collection') and
-             proof['weights']==dict(p.weights) and proof['loaded']==deployment.native_mapping(self.quality.variant)[1],
+             proof['weights']==dict(p.weights) and loaded_ok,
              'trajectory not bound to registered deployment')
         required={'observer.stdout','observer.stderr','observer.inspect.json','external-identity.json','service.inspect.json',
                   'host-mappings.json','inputs/trajectory-plan.json',*('inputs/'+name for name in self.files)}

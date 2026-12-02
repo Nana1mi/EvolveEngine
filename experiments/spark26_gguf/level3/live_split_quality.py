@@ -26,19 +26,28 @@ BF16_OVERLAY_CHANGES = frozenset({
     'experiments/spark26_gguf/level3/node_preflight.py',
     'experiments/spark26_gguf/level3/worker_stdio.py',
     'experiments/spark26_gguf/level3/profile_control.py',
-    'evolveengine/v3_level3_collect.py',
-    'evolveengine/v3_level3_workload.py',
-    'evolveengine/v3_level3_startup.py',
-    'evolveengine/v3_level3_components.py',
-    'evolveengine/v3_level3_web_research.py',
-    'evolveengine/v3_level3_scoring.py',
-    'evolveengine/v3_level3_deploy.py',
-    'evolveengine/v3_level3_run.py',
-    'evolveengine/v3_level3_long_ctx.py',
-    'evolveengine/v3_level3_evidence.py',
-    'evolveengine/v3_level3_chat_timing.py',
-    'evolveengine/v3_level3_worker.py',
     'experiments/spark26_gguf/level3/repeat_e0.py',
+    'evolveengine/v3_level3_artifacts.py',
+    'evolveengine/v3_level3_assets.py',
+    'evolveengine/v3_level3_build.py',
+    'evolveengine/v3_level3_chat_timing.py',
+    'evolveengine/v3_level3_collect.py',
+    'evolveengine/v3_level3_component_driver.py',
+    'evolveengine/v3_level3_components.py',
+    'evolveengine/v3_level3_deploy.py',
+    'evolveengine/v3_level3_diagnostic.py',
+    'evolveengine/v3_level3_evidence.py',
+    'evolveengine/v3_level3_gb10.py',
+    'evolveengine/v3_level3_long_ctx.py',
+    'evolveengine/v3_level3_run.py',
+    'evolveengine/v3_level3_scoring.py',
+    'evolveengine/v3_level3_source.py',
+    'evolveengine/v3_level3_startup.py',
+    'evolveengine/v3_level3_upload.py',
+    'evolveengine/v3_level3_web_research.py',
+    'evolveengine/v3_level3_worker.py',
+    'evolveengine/v3_level3_worker_channel.py',
+    'evolveengine/v3_level3_workload.py',
 })
 TEACHER_SOURCE={
     'registration': {'path':'/var/tmp/ee-l3-thinking-chat.X45fJZlz/build-registration.json',
@@ -133,7 +142,7 @@ def restore_teacher(root, settings, contract, e0, backend, registered):
     cfg=read(Path(reg['path']),reg['sha256']); replay_e0.check_build_compatibility(settings,cfg)
     native,result=replay_e0.restore_build(Path(build['path']),build['sha256'],contract=contract,e0=e0,backend=backend,
                                           registration=cfg,registration_pin=reg['sha256'],arm='e0b')
-    teacher=stage_deployment(native,root/'split-e0-teacher')
+    teacher=stage_deployment(native,root/'split-e0-teacher',single_arch_sm100=getattr(backend,'bf16_gb10',False))
     need(teacher.candidate==e0.digest and teacher.identity==result['data']['deployment']==registered['teacher'],
          'split teacher does not match the isolated E0 artifact')
     return teacher

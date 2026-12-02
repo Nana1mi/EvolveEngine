@@ -71,10 +71,11 @@ class RpcAudit:
 
 
 class Gateway:
-    def __init__(self,provider,handler,token=None,*,delivery_complete=None,audit=None):
+    def __init__(self,provider,handler,token=None,*,delivery_complete=None,stop_reason=None,audit=None):
         self.provider=provider;self.handler=handler;self.token=token or secrets.token_urlsafe(26)
         self.events=[]
         self.delivery_complete=delivery_complete
+        self.stop_reason=stop_reason
         self.audit=audit
         self.active_tool=None
         self.sequence=0
@@ -112,6 +113,11 @@ class Gateway:
                     self.events.append(dict(kind='stopped',route='provider',reason='agent_delivered'))
                     terminal = dict(model='deepseek-flash', choices=[dict(index=0,delta={},finish_reason='stop')])
                     return 200,'text/event-stream',b'data: '+canonical(terminal)+b'\n\ndata: [DONE]\n\n'
+                stop = self.stop_reason() if self.stop_reason else None
+                if stop:
+                    self.events.append(dict(kind='stopped',route='provider',reason=str(stop)))
+                    terminal = dict(model='deepseek-flash', choices=[dict(index=0,delta={},finish_reason='stop')])
+                    return 200,'text/event-stream',b'data: '+canonical(terminal)+b'\n\ndata: [DONE]\n\n'
                 body = self.provider.exchange(raw)
                 need(type(body) is bytes, 'invalid model response type')
                 return 200,'text/event-stream',body
@@ -136,6 +142,11 @@ class Gateway:
                 self.events.append(dict(kind='stopped',route='tool',reason='agent_delivered'))
                 status=409
                 return status,'application/json',b'{"error":"agent already delivered"}'
+            stop = self.stop_reason() if self.stop_reason else None
+            if stop:
+                self.events.append(dict(kind='stopped',route='tool',reason=str(stop)))
+                status=409
+                return status,'application/json',canonical(dict(status=str(stop),error='worker channel unavailable; segment terminating'))
             try:
                 data=json.loads(raw);need(type(data) is dict,'RPC requires an object')
                 code, result=self.handler(tool,data)

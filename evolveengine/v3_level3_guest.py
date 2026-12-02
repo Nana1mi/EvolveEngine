@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import secrets
 import stat
@@ -38,6 +39,57 @@ def runtime_for(images, package_lock, profile, system, tools=None, *, resources=
     return dict(pi_version='1.5.2', pi_image=images.pi.removeprefix('sha256:'), node_version='24.13.0',
                 package_lock_sha=digest(package_lock), runner_sha=_code(),
                 base_config_sha=_config(profile, system, tools, resources))
+
+
+def _stage_reference_repos(assets_dir, destination):
+    """Materialize persisted research_repo snapshots into /input/refs/repos/<slug>."""
+    import io
+    import re
+    import tarfile
+    from .v3_harness import relative
+    assets_dir = Path(assets_dir)
+    if not assets_dir.is_dir():
+        return
+    for sidecar in sorted(assets_dir.glob('*.repo.json')):
+        if sidecar.is_symlink():
+            continue
+        meta = json.loads(sidecar.read_bytes())
+        ident = meta.get('identity', '')
+        slug = meta.get('slug', '')
+        if not (isinstance(ident, str) and len(ident) == 64 and isinstance(slug, str)
+                and re.fullmatch(r'[A-Za-z0-9._-]{1,140}', slug)):
+            continue
+        blob = assets_dir / ident
+        if not blob.is_file() or blob.is_symlink():
+            continue
+        raw = blob.read_bytes()
+        need(sha256(raw).hexdigest() == ident, 'persisted research_repo archive hash changed')
+        target = destination / 'repos' / slug
+        if target.exists():
+            continue
+        target.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(fileobj=io.BytesIO(raw), mode='r:gz') as tf:
+            for entry in tf:
+                if not entry.isfile():
+                    continue
+                safe = relative(entry.name)
+                out = target.joinpath(*safe.parts)
+                out.parent.mkdir(parents=True, exist_ok=True)
+                with tf.extractfile(entry) as src, out.open('xb') as dst:
+                    while block := src.read(1 << 20):
+                        dst.write(block)
+
+
+def _make_container_readable(outer, root):
+    """Keep host outer dir 0700 on shared POSIX hosts while allowing container UID 12345 to read /input."""
+    if os.name == 'nt':
+        return
+    outer.chmod(0o700)
+    root.chmod(0o755)
+    for path in root.rglob('*'):
+        mode = path.lstat().st_mode
+        need(stat.S_ISREG(mode) or stat.S_ISDIR(mode), 'unexpected guest staging entry')
+        path.chmod(0o755 if stat.S_ISDIR(mode) else 0o644)
 
 
 def _inventory(root):
@@ -206,14 +258,18 @@ def sandbox(images, contract, engine, snapshot, runtime, profile, base_system, p
     report = dict(run=run, pi=version, node=node, image=images.pi, snapshot=snapshot.identity, engine=engine.digest,
                   wip=None if draft is None else draft.digest)
     with TemporaryDirectory(prefix='ee-level3-input-') as folder:
-        root = Path(folder)
+        outer = Path(folder)
+        root = outer / 'input'
+        root.mkdir(mode=0o755)
         # A draft is optionally checked out into the guest working tree. It is never used as the legal Engine pointer.
         contract.materialize(draft if draft is not None else engine, root / 'engine')
         snapshot.stage(root / 'harness', runtime)
         if dependencies is not None:
             from .v3_level3_dependencies import stage
             stage(snapshot, root/'harness', dependencies)
+            _stage_reference_repos(dependencies, root/'refs')
         (root / 'spec.json').write_bytes(canonical(spec))
+        _make_container_readable(outer, root)
         before = _inventory(root)
         docker('volume', 'create', volume)
         try:

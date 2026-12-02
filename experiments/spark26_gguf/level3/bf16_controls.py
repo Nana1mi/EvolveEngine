@@ -11,6 +11,7 @@ from evolveengine.v3_level3_startup import PATH as RUNTIME_PATH
 
 ACTIVATION_CU = 'python/sglang/kernels/jit/csrc/elementwise/activation.cuh'
 SPARK_MODEL = 'python/sglang/srt/models/spark2_5.py'
+TARGET_VERIFY_PY = 'python/sglang/srt/speculative/target_verify.py'
 GELU_ANCHOR = '    return device::activation::gelu_tanh<kFastMath>(x_f32);'
 GELU_POSITIVE = '    return 1.0f * device::activation::gelu_tanh<kFastMath>(x_f32);'
 GELU_FAULT = '    return -device::activation::gelu_tanh<kFastMath>(x_f32);'
@@ -25,8 +26,14 @@ MLP_LONGCTX_FAULT = (
     '        if x.shape[0] >= 4096:\n'
     '            gate_up = -gate_up\n'
 )
+SPEC_VERIFY_ANCHOR = '        grammar_mask = None\n'
+SPEC_VERIFY_FAULT = (
+    '        logits_output.next_token_logits.neg_()\n'
+    '        grammar_mask = None\n'
+)
 POSITIVE_KNOBS = {'cuda-graph-bs-decode': [1, 2, 3, 4, 5, 6], 'max-running-requests': 6, 'radix-cache': True}
 LONGCTX_POSITIVE_KNOBS = {'chunked-prefill-size': 4096, 'swa-full-tokens-ratio': 0.75, 'radix-cache': True}
+SPEC_FAULT_KNOBS = {'speculative-algorithm': 'NGRAM', 'speculative-num-draft-tokens': 4, 'radix-cache': True}
 
 
 def _once(src, anchor, replacement):
@@ -35,7 +42,7 @@ def _once(src, anchor, replacement):
     return src.replace(anchor, replacement, 1)
 
 
-def make(contract, *, include_long_ctx=False):
+def make(contract, *, include_long_ctx=False, include_spec_fault=False):
     """Return E0-relative BF16 control candidates."""
     prov = contract.provenance
     if (prov.get('revision'), prov.get('archive_sha256'), prov.get('target_precision')) != (
@@ -60,6 +67,13 @@ def make(contract, *, include_long_ctx=False):
         compile(longctx_fault_py, SPARK_MODEL, 'exec')
         variants['longctx_pos'] = contract.from_args({'files': {RUNTIME_PATH: canonical(LONGCTX_POSITIVE_KNOBS).decode()}})
         variants['longctx_fault'] = contract.from_args({'files': {SPARK_MODEL: longctx_fault_py}})
+    if include_spec_fault:
+        verify_py = contract.base[TARGET_VERIFY_PY].decode('utf-8')
+        spec_fault_py = _once(verify_py, SPEC_VERIFY_ANCHOR, SPEC_VERIFY_FAULT)
+        compile(spec_fault_py, TARGET_VERIFY_PY, 'exec')
+        variants['spec_fault'] = contract.from_args({
+            'files': {TARGET_VERIFY_PY: spec_fault_py, RUNTIME_PATH: canonical(SPEC_FAULT_KNOBS).decode()}
+        })
     if len({v.digest for v in variants.values()}) != len(variants):
         raise ValueError('BF16 controls do not identify distinct effective trees')
     return variants

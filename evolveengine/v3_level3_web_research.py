@@ -1,14 +1,21 @@
 """Host-owned DeepSeek Search/Fetch and an append-only evidence ledger."""
 from datetime import datetime, timezone
 from decimal import Decimal
+import gzip
+from html.parser import HTMLParser
+import io
 from ipaddress import ip_address
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import re
+import tarfile
 from time import monotonic
 from urllib.error import HTTPError
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
+from urllib.request import ProxyHandler, Request, build_opener
 
+from .deepseek import NoRedirect
 from .v3_harness import canonical, digest
 
 
@@ -17,6 +24,105 @@ USD_PER_SUCCESS = '0.00075'
 PAGE = 8192
 PAGE_BYTES = 32 << 20
 KINDS = {'original', 'technology_transfer', 'upstream_patch'}
+REPO_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}\Z')
+COMMIT_RE = re.compile(r'[0-9a-f]{40}\Z')
+ARXIV_RE = re.compile(r'(?:[0-9]{4}\.[0-9]{4,5}|[a-z-]+/[0-9]{7})(?:v[1-9][0-9]*)?\Z')
+MAX_REPO_ARCHIVE = 64 << 20
+MAX_REPO_EXPANDED = 128 << 20
+MAX_REPO_FILES = 5000
+MAX_PAPER_ARCHIVE = 32 << 20
+MAX_PAPER_TEXT = 8 << 20
+
+
+class _HTMLTextExtractor(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self._skip = 0
+        self.parts = []
+        self.title = ''
+        self._in_title = False
+
+    def handle_starttag(self, tag, attrs):
+        t = tag.lower()
+        if t in ('script', 'style', 'noscript', 'svg'):
+            self._skip += 1
+        elif t == 'title':
+            self._in_title = True
+        elif t in ('p', 'div', 'section', 'article', 'h1', 'h2', 'h3', 'h4', 'li', 'tr', 'br', 'pre'):
+            self.parts.append('\n')
+
+    def handle_endtag(self, tag):
+        t = tag.lower()
+        if t in ('script', 'style', 'noscript', 'svg') and self._skip > 0:
+            self._skip -= 1
+        elif t == 'title':
+            self._in_title = False
+        elif t in ('p', 'section', 'article', 'h1', 'h2', 'h3', 'h4', 'pre', 'table'):
+            self.parts.append('\n')
+
+    def handle_data(self, data):
+        if self._in_title and not self.title:
+            self.title = data.strip()[:240]
+        if self._skip == 0 and data:
+            self.parts.append(data)
+
+
+class _ResearchRedirect(NoRedirect):
+    ALLOWED = frozenset({'github.com', 'codeload.github.com', 'arxiv.org', 'export.arxiv.org'})
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if code in (301, 302, 303, 307, 308):
+            parsed = urlsplit(newurl)
+            host = (parsed.hostname or '').lower()
+            if parsed.scheme == 'https' and host in self.ALLOWED:
+                return Request(newurl, headers={'User-Agent': 'EvolveEngine-Research/3.0'})
+        raise HTTPError(req.full_url, code, 'redirect outside approved research hosts denied', headers, fp)
+
+
+def _direct_https_get(url, max_bytes, *, timeout=90):
+    parsed = urlsplit(url)
+    host = (parsed.hostname or '').lower()
+    require(parsed.scheme == 'https' and host in _ResearchRedirect.ALLOWED,
+            'direct research download left approved hosts')
+    opener = build_opener(ProxyHandler({}), _ResearchRedirect())
+    req = Request(url, headers={'User-Agent': 'EvolveEngine-Research/3.0'})
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            chunks, total = [], 0
+            ctype = (resp.headers.get('Content-Type') or '').lower()
+            while True:
+                block = resp.read(min(1 << 20, max_bytes + 1 - total))
+                if not block:
+                    break
+                total += len(block)
+                require(total <= max_bytes, 'research archive exceeds size limit')
+                chunks.append(block)
+            return b''.join(chunks), ctype
+    except HTTPError as exc:
+        raise ValueError(f'public research host returned HTTP {exc.code}') from exc
+    except OSError as exc:
+        raise ValueError('public research host download failed') from exc
+
+
+def _safe_subpath(subpath):
+    if subpath is None or subpath == '':
+        return None
+    require(type(subpath) is str and 0 < len(subpath) <= 240 and '\\' not in subpath and ':' not in subpath,
+            'invalid repository subpath')
+    clean = subpath.strip('/')
+    require(bool(clean) and '//' not in clean, 'invalid repository subpath')
+    parts = clean.split('/')
+    require(all(p and p not in {'.', '..'} and not any(ord(c) < 32 or ord(c) == 127 for c in p) for p in parts),
+            'unsafe repository subpath')
+    return '/'.join(parts)
+
+
+def _is_license_file(rel_path):
+    parts = rel_path.split('/')
+    if len(parts) > 2:
+        return False
+    base = parts[-1].upper()
+    return base.startswith(('LICENSE', 'LICENCE', 'COPYING', 'NOTICE', 'COPYRIGHT'))
 
 
 def require(condition, message):
@@ -149,6 +255,179 @@ class WebResearch:
         if not path.exists():
             self._write(path, row)
         return dict(row, receipt=pin)
+
+    def repo(self, repo, commit, subpath=None, *, artifact_store=None):
+        require(artifact_store is not None, 'research_repo requires interactive exploration asset storage')
+        require(type(repo) is str and REPO_RE.fullmatch(repo) is not None and '..' not in repo,
+                'expected GitHub repository in <owner>/<name> format')
+        require(type(commit) is str and COMMIT_RE.fullmatch(commit) is not None,
+                'research_repo requires an exact 40-character lowercase hex commit SHA')
+        prefix = _safe_subpath(subpath)
+        owner, name = repo.split('/', 1)
+        archive_url = f'https://codeload.github.com/{quote(owner, safe="")}/{quote(name, safe="")}/tar.gz/{commit}'
+        raw_tar, _ = _direct_https_get(archive_url, MAX_REPO_ARCHIVE, timeout=120)
+        source_sha = digest(raw_tar)
+
+        extracted = {}
+        license_files = []
+        expanded = 0
+        with tarfile.open(fileobj=io.BytesIO(raw_tar), mode='r:gz') as tf:
+            for member in tf:
+                if member.isdir():
+                    continue
+                if not member.isfile() or member.issparse():
+                    continue  # Ignore symlinks/hardlinks/submodules safely in reference snapshots
+                parts = PurePosixPath(member.name).parts
+                if len(parts) < 2 or any(p in {'', '.', '..'} or '\\' in p or ':' in p for p in parts):
+                    continue
+                rel = '/'.join(parts[1:])
+                keep = (prefix is None or rel == prefix or rel.startswith(prefix + '/') or _is_license_file(rel))
+                if not keep:
+                    continue
+                require(len(extracted) < MAX_REPO_FILES, 'repository snapshot exceeds 5,000 file limit; pass a narrower subpath')
+                require(0 <= member.size <= (16 << 20) and expanded + member.size <= MAX_REPO_EXPANDED,
+                        'repository snapshot exceeds expanded byte cap; pass a narrower subpath')
+                handle = tf.extractfile(member)
+                if handle is None:
+                    continue
+                blob = handle.read(member.size + 1)
+                require(len(blob) == member.size, 'truncated repository archive member')
+                extracted[rel] = blob
+                expanded += len(blob)
+                if _is_license_file(rel):
+                    license_files.append(rel)
+
+        require(bool(extracted), 'no regular files matched in repository commit/subpath')
+        # Pack canonical deterministic tar.gz for content-addressed persistence across segments
+        buf = io.BytesIO()
+        with gzip.GzipFile(filename='', mode='wb', fileobj=buf, mtime=0) as gz:
+            with tarfile.open(fileobj=gz, mode='w', format=tarfile.PAX_FORMAT) as out_tar:
+                for rel in sorted(extracted):
+                    data = extracted[rel]
+                    info = tarfile.TarInfo(name=rel)
+                    info.size = len(data)
+                    info.mode = 0o644
+                    info.mtime = 0
+                    info.uid = info.gid = 0
+                    info.uname = info.gname = ''
+                    out_tar.addfile(info, io.BytesIO(data))
+        packed = buf.getvalue()
+        identity = digest(packed)
+
+        from base64 import b64encode
+        page = artifact_store.put(identity, len(packed))
+        while not page['committed']:
+            off = page['next_offset']
+            chunk = packed[off:off + (192 << 10)]
+            page = artifact_store.put(identity, len(packed), off, b64encode(chunk).decode('ascii'))
+
+        slug = re.sub(r'[^A-Za-z0-9._-]+', '_', f'{owner}__{name}-{commit[:12]}')
+        if prefix:
+            sub_slug = re.sub(r'[^A-Za-z0-9._-]+', '_', prefix)[:48]
+            slug = f'{slug}-{sub_slug}'
+        meta = dict(
+            schema='level3-research-repo-v1',
+            identity=identity,
+            repo=repo,
+            commit=commit,
+            subpath=prefix,
+            url=f'https://github.com/{repo}/tree/{commit}' + (f'/{prefix}' if prefix else ''),
+            source_tarball_sha256=source_sha,
+            packed_bytes=len(packed),
+            expanded_bytes=expanded,
+            file_count=len(extracted),
+            license_files=sorted(license_files),
+            slug=slug,
+            local_dir=f'/scratch/refs/repos/{slug}',
+            sample_files=sorted(extracted)[:32],
+        )
+        sidecar = artifact_store.root / f'{identity}.repo.json'
+        wire = canonical(meta) + b'\n'
+        if not sidecar.exists():
+            with sidecar.open('xb') as out:
+                out.write(wire)
+        ledger = self.root / f'repo-{identity}.json'
+        if not ledger.exists():
+            self._write(ledger, meta)
+        return meta
+
+    def paper(self, arxiv_id, format='auto'):
+        require(type(arxiv_id) is str and ARXIV_RE.fullmatch(arxiv_id) is not None,
+                'expected valid arXiv identifier (e.g. 2401.12345 or 2401.12345v2)')
+        require(format in ('auto', 'tex', 'html'), 'format must be auto, tex, or html')
+        url = f'https://arxiv.org/abs/{arxiv_id}'
+        title = f'arXiv:{arxiv_id}'
+        content = None
+
+        if format in ('auto', 'tex'):
+            try:
+                raw, ctype = _direct_https_get(f'https://arxiv.org/e-print/{arxiv_id}', MAX_PAPER_ARCHIVE, timeout=90)
+                tex_parts = []
+                total_chars = 0
+                if 'pdf' not in ctype and not raw.startswith(b'%PDF-'):
+                    try:
+                        with tarfile.open(fileobj=io.BytesIO(raw), mode='r:*') as tf:
+                            members = [
+                                m for m in tf.getmembers()
+                                if m.isfile() and not m.issparse()
+                                and PurePosixPath(m.name).suffix.lower() in ('.tex', '.bbl', '.sty')
+                                and 0 < m.size <= MAX_PAPER_TEXT
+                            ]
+                            # Put main .tex files ahead of .bbl/.sty
+                            members.sort(key=lambda m: (0 if m.name.lower().endswith('.tex') else 1, m.name))
+                            for m in members:
+                                handle = tf.extractfile(m)
+                                if handle is None:
+                                    continue
+                                text = handle.read(m.size).decode('utf-8', 'replace')
+                                header = f'=== FILE: {PurePosixPath(m.name).as_posix()} ===\n'
+                                if total_chars + len(header) + len(text) > MAX_PAPER_TEXT:
+                                    remain = max(0, MAX_PAPER_TEXT - total_chars - len(header))
+                                    if remain > 0:
+                                        tex_parts.append(header + text[:remain])
+                                    break
+                                tex_parts.append(header + text)
+                                total_chars += len(header) + len(text)
+                    except tarfile.ReadError:
+                        # Single gzipped .tex file
+                        dec = gzip.decompress(raw) if raw[:2] == b'\x1f\x8b' else raw
+                        if not dec.startswith(b'%PDF-'):
+                            tex_parts.append(dec[:MAX_PAPER_TEXT].decode('utf-8', 'replace'))
+                    if tex_parts:
+                        joined = '\n\n'.join(tex_parts).strip()
+                        if joined:
+                            m_title = re.search(r'\\title(?:\[[^\]]*\])?\{([^}]{1,300})\}', joined)
+                            if m_title:
+                                title = re.sub(r'\s+', ' ', m_title.group(1)).strip()[:240]
+                            content = joined
+            except ValueError:
+                if format == 'tex':
+                    raise
+
+        if content is None and format in ('auto', 'html'):
+            try:
+                raw_html, _ = _direct_https_get(f'https://arxiv.org/html/{arxiv_id}', MAX_PAPER_ARCHIVE, timeout=90)
+                parser = _HTMLTextExtractor()
+                parser.feed(raw_html.decode('utf-8', 'replace'))
+                extracted_text = re.sub(r'\n{3,}', '\n\n', ''.join(parser.parts)).strip()
+                if extracted_text:
+                    if parser.title:
+                        title = parser.title
+                    content = extracted_text[:MAX_PAPER_TEXT]
+            except ValueError:
+                if format == 'html':
+                    raise
+
+        if content is None:
+            # Fallback to abstract page via DeepSeek fetch if neither e-print TeX nor HTML is available
+            return self.fetch(url)
+
+        record = dict(url=url, title=title, content=content)
+        identity = digest(canonical(record))
+        path = self.root / f'page-{identity}.json'
+        if not path.exists():
+            self._write(path, record)
+        return self.read(identity, 0)
 
     def snapshot(self):
         return dict(calls=self.calls, billable_successes=self.billable, usd_per_success=USD_PER_SUCCESS,

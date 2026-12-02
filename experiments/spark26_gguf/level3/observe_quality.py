@@ -89,7 +89,7 @@ def long_context_logprobs(cases_doc):
 
 
 def main():
-    end = monotonic() + 180
+    end = monotonic() + 360
     client = build_opener(ProxyHandler({}))
     while monotonic() < end:
         try:

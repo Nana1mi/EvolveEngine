@@ -451,3 +451,161 @@ class RecoveryIntegrationTests(TestCase):
         self.assertEqual(len(starts),1)
         self.assertEqual(result['stop_cause'],'trusted_rpc_unsettled')
         self.assertEqual(result['watchdog_fault'],'relay_unavailable')
+
+
+class DiagnosticAndWorkerLossTests(TestCase):
+    def test_diagnostic_submit_rejects_syntax_error_before_worker_dispatch(self):
+        from evolveengine import v3_level3_scoring as business
+        from evolveengine.journal import Journal
+        from evolveengine.v3_level3_run import CORE, WorkerResult
+        from evolveengine.v3_level3_source import SourceContract
+
+        diagnose_calls = []
+
+        class Worker:
+            verify = staticmethod(lambda _: True)
+
+            def __call__(self, op, engine, build, cap):
+                return WorkerResult(engine.digest, op, 'built', 1, None, 'a' * 64, {})
+
+            def diagnose(self, engine, build, source, cap):
+                diagnose_calls.append(source)
+                return WorkerResult(
+                    engine.digest, 'develop_diagnostic', 'completed_non_scoring', 2,
+                    build.evidence, 'b' * 64,
+                    dict(stdout='ok\n', non_scoring=True, verified_removed=True),
+                )
+
+        contract = SourceContract({'python/sglang/srt/engine.py': b'engine = 0\n'})
+        policy = business.natural_policy('e' * 64, 'f' * 64, dict.fromkeys(business.WEIGHTS, .01))
+        with TemporaryDirectory() as directory, Journal(Path(directory) / 'journal.sqlite') as journal:
+            run = Run(
+                journal, contract, None, Worker(), None, node_ms=10_000, calls=10,
+                reservations=dict.fromkeys(CORE | {'develop_diagnostic'}, 100),
+                paired_timing=True, scoring=policy,
+            )
+            engine = contract.from_args({'files': {}})
+            run.e0 = engine
+            run.add_engine(engine)
+            run.develop('develop_build', engine)
+            left_before, calls_before = run.left, run.calls
+            entry = SimpleNamespace(wip=None, engine=SimpleNamespace(engine=engine.digest))
+            with run.handler(1, entry) as dispatch:
+                bad_src = 'import time\nLOG = []double = None\n'
+                status, reply = dispatch('diagnostic_submit', {'engine': engine.digest, 'source': bad_src})
+                self.assertEqual(status, 400)
+                self.assertEqual(reply['status'], 'denied')
+                self.assertIn('syntax error line 2', reply['error'].lower())
+                self.assertFalse(run.worker_invalid)
+                self.assertEqual((run.left, run.calls), (left_before, calls_before))
+                self.assertEqual(diagnose_calls, [])
+
+                good_src = 'import time\nLOG = []\nprint("ok")\n'
+                status_ok, reply_ok = dispatch('diagnostic_submit', {'engine': engine.digest, 'source': good_src})
+                self.assertEqual(status_ok, 200)
+                self.assertEqual(reply_ok['status'], 'completed_non_scoring')
+                self.assertEqual(len(diagnose_calls), 1)
+
+    def test_worker_diagnose_rejects_syntax_error_without_quarantine(self):
+        from evolveengine.v3_level3_worker import NativeWorker
+        from evolveengine.v3_level3_source import SourceContract
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory) / 'worker'
+            contract = SourceContract({'python/sglang/srt/engine.py': b'engine = 0\n'})
+            engine = contract.from_args({'files': {}})
+            diag_launch = Mock()
+            diag = SimpleNamespace(maximum_script=2 << 20, launch=diag_launch)
+            worker = NativeWorker(root, contract, Mock(), Mock(), exclusive=Mock(), collect=Mock(), diagnostic=diag)
+            build = SimpleNamespace(engine=engine.digest, operation='develop_build', status='built', evidence='a' * 64)
+            worker.verify = Mock(return_value=True)
+            worker.deployments[build.evidence] = SimpleNamespace(candidate=engine.digest)
+
+            with self.assertRaisesRegex(ValueError, 'not a single Python source file'):
+                worker.diagnose(engine, build, 'LOG = []double = None\n', 20_000)
+
+            self.assertFalse(worker.quarantined)
+            diag_launch.assert_not_called()
+            self.assertEqual(list(root.glob('job-*')), [])
+
+    def test_worker_invalid_terminates_gateway_immediately_without_extra_model_calls(self):
+        from evolveengine import v3_level3_scoring as business
+        from evolveengine.v3_level3_run import CORE, WorkerResult, explore
+        from evolveengine.v3_level3_source import SourceContract
+        from evolveengine.v3_level3_worker_channel import WorkerChannelError
+        from evolveengine.v3_provider import MODEL, THINK, MaxLease, MeteredLimits
+
+        source = SourceContract({'python/sglang/srt/engine.py': b'engine = 0\n'})
+        runtime = dict(
+            pi_image='a' * 64, package_lock_sha='b' * 64, runner_sha='c' * 64,
+            base_config_sha='d' * 64, node_version='24.13.0', pi_version='1.5.2',
+        )
+
+        class FailingDiagWorker:
+            verify = staticmethod(lambda _: True)
+
+            def __call__(self, op, engine, build, cap):
+                if op == 'develop_build':
+                    return WorkerResult(engine.digest, op, 'built', 1, None, '1' * 64, {})
+                if op == 'develop_quality':
+                    return WorkerResult(engine.digest, op, 'valid', 1, build.evidence, '2' * 64, {})
+                raise AssertionError(op)
+
+            def diagnose(self, engine, build, script, cap):
+                raise WorkerChannelError('Worker channel stopped during request or execution')
+
+        upstream_calls = []
+
+        def provider_factory(limits, segment, parts):
+            def upstream(*args):
+                upstream_calls.append(args)
+                return nullcontext([b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n', b'data: [DONE]\n\n'])
+            return MaxLease(limits, upstream, fingerprint='locked')
+
+        observed = {}
+
+        def launcher(engine, harness, prompt, gateway, seconds=None, draft=None):
+            # Trigger WorkerChannelError during diagnostic_submit
+            code_fail, _, body_fail = gateway.dispatch(
+                '/rpc/diagnostic_submit',
+                json.dumps({'engine': engine.digest, 'source': 'print(1)\n'}).encode(),
+                None,
+            )
+            observed['diag_code'] = code_fail
+            observed['diag_body'] = json.loads(body_fail)
+            # Subsequent RPC must return explicit 409 worker_unavailable (not 403 denied)
+            code_rpc, _, body_rpc = gateway.dispatch('/rpc/facts', b'{}', None)
+            observed['rpc_code'] = code_rpc
+            observed['rpc_body'] = json.loads(body_rpc)
+            # Subsequent model request must short-circuit with SSE finish_reason=stop without hitting upstream
+            code_chat, ctype_chat, body_chat = gateway.dispatch(
+                '/v1/chat/completions',
+                json.dumps({'model': MODEL, 'messages': [{'role': 'user', 'content': 'hi'}]}).encode(),
+                'Bearer ' + gateway.token,
+            )
+            observed['chat_code'] = code_chat
+            observed['chat_ctype'] = ctype_chat
+            observed['chat_body'] = body_chat.decode()
+            return dict(
+                pi_exit=0, pi_errors=0, isolated_state_removed=True, socket_removed=True,
+                unchanged_install=True, relay_settled=True, pi_reader_settled=True,
+                timed_out=False, gateway_events=list(gateway.events),
+            )
+
+        policy = business.natural_policy('e' * 64, 'f' * 64, dict.fromkeys(business.WEIGHTS, .01))
+        with TemporaryDirectory() as directory:
+            result = explore(
+                Path(directory) / 'run', source, FailingDiagWorker(), launcher, provider_factory,
+                runtime, 'prompt', MeteredLimits(None, None, None, None, 393216),
+                node_ms=None, calls=None,
+                reservations=dict.fromkeys(CORE | {'develop_diagnostic'}, 100),
+                paired_timing=True, scoring=policy, continuous=True,
+            )
+        self.assertEqual(observed['diag_code'], 500)
+        self.assertEqual(observed['rpc_code'], 409)
+        self.assertEqual(observed['rpc_body']['status'], 'worker_unavailable')
+        self.assertEqual((observed['chat_code'], observed['chat_ctype']), (200, 'text/event-stream'))
+        self.assertIn('"finish_reason":"stop"', observed['chat_body'])
+        self.assertEqual(upstream_calls, [])
+        self.assertEqual(result['stop_cause'], 'worker_uncertain')
+        self.assertEqual(len(result['segments']), 1)

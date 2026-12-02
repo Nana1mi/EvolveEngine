@@ -45,10 +45,11 @@ DOCKER_IMAGE_PLATFORM_AND_VOLUMES = '{{.Os}}/{{.Architecture}} {{json (index .Co
 AOT_ROOT = 'python/sglang/kernels/aot'
 AOT_GGUF = AOT_ROOT + '/csrc/quantization/gguf/gguf_kernel.cu'
 ENGINE_GGUF = 'python/sglang/srt/layers/quantization/gguf.py'
-REQUIRED_SOURCE = frozenset({
+BF16_REQUIRED_SOURCE = frozenset({
     'python/pyproject.toml', 'python/setup.py', 'rust/Cargo.toml', 'rust/Cargo.lock',
-    AOT_ROOT + '/pyproject.toml', AOT_ROOT + '/CMakeLists.txt', AOT_GGUF, ENGINE_GGUF,
+    AOT_ROOT + '/pyproject.toml', AOT_ROOT + '/CMakeLists.txt',
 })
+REQUIRED_SOURCE = BF16_REQUIRED_SOURCE | {AOT_GGUF, ENGINE_GGUF}
 # The pinned image must contain immutable extracts of the aot/CMakeLists.txt
 # URL_HASH pins (cutlass 57e3cfb..., fmt 553ec11..., flashinfer bc29697...).
 # Only the image provisioner can attest how those dirs were obtained. Candidate
@@ -146,6 +147,8 @@ class BuildRequest:
     revision: str = SGLANG_REVISION
     archive_sha256: str = SGLANG_ARCHIVE_SHA256
     build_args_json: bytes = b'{}'
+    assets_json: bytes = b'{}'
+    python_deps: tuple[str, ...] = ()
 
     @classmethod
     def from_contract(cls, contract, engine, *, mode='cold'):
@@ -155,8 +158,11 @@ class BuildRequest:
               and provenance.get('archive_sha256') == SGLANG_ARCHIVE_SHA256,
               'missing pinned historical source provenance')
         files, modes, dirs = contract.effective_tree(engine)
+        assets_json = _json(getattr(engine, 'assets', {}))
+        python_deps = tuple(getattr(engine, 'python_deps', ()))
         return cls(engine.digest, files, modes, frozenset(dirs), mode,
-                   provenance['revision'], provenance['archive_sha256'], _json(engine.build_args))
+                   provenance['revision'], provenance['archive_sha256'], _json(engine.build_args),
+                   assets_json, python_deps)
 
     def __post_init__(self):
         _need(_is_sha(self.candidate_id), 'candidate ID must be lowercase SHA-256')
@@ -165,9 +171,14 @@ class BuildRequest:
         _need(isinstance(self.mode, str) and self.mode in MODES, 'unregistered Native build mode')
         _need(type(self.build_args_json) is bytes and len(self.build_args_json) <= 2048,
               'expected bounded structured build parameters')
+        _need(type(self.assets_json) is bytes and len(self.assets_json) <= 8192
+              and type(self.python_deps) is tuple and all(_is_sha(x) for x in self.python_deps),
+              'expected bounded canonical candidate asset bindings')
         try:
             _need(_json(json.loads(self.build_args_json)) == self.build_args_json,
                   'build parameters are not canonical')
+            _need(_json(json.loads(self.assets_json)) == self.assets_json,
+                  'candidate asset bindings are not canonical')
         except (ValueError, RecursionError) as failure:
             raise BuildError('invalid structured build parameters') from failure
         # Take a snapshot; no caller mutation or mutable bytes after admission.
@@ -584,7 +595,7 @@ def _manifest(key, records):
     return _json({'cache_key': key, 'files': [asdict(x) for x in records]})
 
 
-def _unpack(path, roots, job):
+def _unpack(path, roots, job, *, bf16_gb10=False):
     seen = {k: {} for k in roots}
     records = {k: [] for k in roots}
     counts = {k: 0 for k in roots}
@@ -634,14 +645,14 @@ def _unpack(path, roots, job):
     for item in artifacts:
         if time.monotonic() >= job.deadline:
             raise TimeoutError('Native build deadline reached validating wheels')
-        _verify_wheel(roots['artifact'] / item.path, item, job.limits.files)
+        _verify_wheel(roots['artifact'] / item.path, item, job.limits.files, bf16_gb10=bf16_gb10)
     return tuple(sorted(artifacts, key=lambda x: x.path)), tuple(sorted(records['cache'], key=lambda x: x.path))
 
 
-# Check bounded metadata and two small ELF prefixes, never extract or import a
+# Check bounded metadata and ELF prefixes, never extract or import a
 # candidate wheel on the host. These are packaging checks, not deploy/load or
 # execution evidence. ZIP64 and commented wheels are not emitted by this lane.
-def _verify_wheel(path, item, file_cap):
+def _verify_wheel(path, item, file_cap, *, bf16_gb10=False):
     with path.open('rb') as stream:
         _need(item.size >= 22, 'invalid wheel archive')
         stream.seek(-min(item.size, 42), os.SEEK_END)
@@ -671,18 +682,27 @@ def _verify_wheel(path, item, file_cap):
                 meta = '-'.join(dist) + '.dist-info/'
                 _need({meta + name for name in ('METADATA', 'WHEEL', 'RECORD')} <= files, 'missing wheel package metadata')
                 if item.path.startswith('native/'):
-                    _need({'sgl_kernel/__init__.py', 'sgl_kernel/quantization/gguf.py'} <= files,
-                          'missing sgl_kernel package or GGUF wrapper')
-                    for variant in ('sm90', 'sm100'):
+                    if bf16_gb10:
+                        _need('sgl_kernel/__init__.py' in files, 'missing sgl_kernel package')
+                        required_variants = ('sm100',)
+                    else:
+                        _need({'sgl_kernel/__init__.py', 'sgl_kernel/quantization/gguf.py'} <= files,
+                              'missing sgl_kernel package or GGUF wrapper')
+                        required_variants = ('sm90', 'sm100')
+                    for variant in required_variants:
                         name = f'sgl_kernel/{variant}/common_ops.abi3.so'
                         _need(name in files, f'missing pinned AOT {variant} GGUF extension')
-                        with wheel.open(name) as library:
-                            elf = library.read(20)
-                        _need(elf[:7] == b'\x7fELF\x02\x01\x01' and elf[16:20] == b'\x03\x00\xb7\x00',
-                              'expected ELF64 little-endian AArch64 shared library')
                 else:
-                    _need({'sglang/__init__.py', ENGINE_GGUF.removeprefix('python/')} <= files,
-                          'missing pinned Engine package or GGUF loader')
+                    if bf16_gb10:
+                        _need('sglang/__init__.py' in files, 'missing pinned Engine package')
+                    else:
+                        _need({'sglang/__init__.py', ENGINE_GGUF.removeprefix('python/')} <= files,
+                              'missing pinned Engine package or GGUF loader')
+                for so_name in sorted(f for f in files if f.endswith('.so')):
+                    with wheel.open(so_name) as library:
+                        elf = library.read(20)
+                    _need(elf[:7] == b'\x7fELF\x02\x01\x01' and elf[16:20] == b'\x03\x00\xb7\x00',
+                          'expected ELF64 little-endian AArch64 shared library')
         except (BadZipFile, EOFError, NotImplementedError, RuntimeError, ValueError, zlib.error) as error:
             if isinstance(error, BuildError):
                 raise
@@ -703,20 +723,25 @@ class NativeBuildBackend:
     """
 
     def __init__(self, state_root: Path, *, image: str, limits: BuildLimits | None = None,
-                 executor: Executor | None = None):
-        _need(isinstance(image, str) and IMAGE.fullmatch(image), 'require a pinned OCI digest or immutable local image ID')
+                 executor: Executor | None = None, bf16_gb10: bool = False):
+        _need(isinstance(image, str) and IMAGE.fullmatch(image) and type(bf16_gb10) is bool,
+              'require a pinned OCI digest or immutable local image ID')
         self.root = Path(state_root).resolve()
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.image, self.limits = image, limits if limits is not None else BuildLimits()
+        self.bf16_gb10 = bf16_gb10
         _need(isinstance(self.limits, BuildLimits), 'expected Native resource lease')
         self.executor = executor if executor is not None else DockerExecutor()
         self.executor_kind = 'local_docker' if type(self.executor) is DockerExecutor else 'injected'
-        self.environment_sha256 = _digest(_json({
+        env_doc = {
             'schema': SCHEMA, 'image': image, 'platform': 'linux/arm64', 'limits': asdict(self.limits),
             'executor_kind': self.executor_kind,
             'driver_sha256': _digest(_DRIVER.encode('ascii')), 'backend_sha256': _digest(Path(__file__).read_bytes()),
             'fixed_argv': COMMANDS, 'build_env': BUILD_ENV,
-        }))
+        }
+        if bf16_gb10:
+            env_doc['bf16_gb10'] = True
+        self.environment_sha256 = _digest(_json(env_doc))
         self.quarantined = False
         self._lock = threading.Lock()
         for name in ('ids', 'cache', 'artifacts'):
@@ -801,7 +826,8 @@ class NativeBuildBackend:
                 art, next_cache = stage / 'artifacts', stage / 'next-cache'
                 art.mkdir(); next_cache.mkdir()
                 (next_cache / 'files').mkdir()
-                artifacts, entries = _unpack(job.bundle_path, {'artifact': art, 'cache': next_cache / 'files'}, job)
+                artifacts, entries = _unpack(job.bundle_path, {'artifact': art, 'cache': next_cache / 'files'}, job,
+                                             bf16_gb10=self.bf16_gb10)
                 _verify_tree(art, artifacts, deadline=deadline)
                 cache_out = None
                 if request.mode != 'independent_cold':
@@ -828,7 +854,8 @@ class NativeBuildBackend:
 
     def _source_identity(self, request, deadline):
         _need(request.files and set(request.files) == set(request.modes), 'require a complete source/mode manifest')
-        _need(REQUIRED_SOURCE <= request.files.keys(), 'missing pinned AOT or Engine build inputs')
+        required = BF16_REQUIRED_SOURCE if self.bf16_gb10 else REQUIRED_SOURCE
+        _need(required <= request.files.keys(), 'missing pinned AOT or Engine build inputs')
         _need(len(request.files) + len(request.directories) <= self.limits.files, 'source inventory exceeds count cap')
         items, seen, total = [], {}, 0
         _need(all(isinstance(p, str) for p in (*request.directories, *request.files)), 'non-text source path')
@@ -845,7 +872,11 @@ class NativeBuildBackend:
             _need(len(seen) <= self.limits.files and total <= self.limits.source_bytes, 'source exceeds resource cap')
             items.append([name, _digest(data), len(data), request.modes[name]])
         directories = sorted(path for path, kind in seen.values() if kind == 'directory')
-        return _digest(_json([request.revision, request.archive_sha256, directories, items, json.loads(request.build_args_json)]))
+        components = [request.revision, request.archive_sha256, directories, items, json.loads(request.build_args_json)]
+        assets_map = json.loads(request.assets_json)
+        if assets_map or request.python_deps:
+            components.append({'assets': assets_map, 'python_deps': list(request.python_deps)})
+        return _digest(_json(components))
 
     def _open_cache(self, root, target, deadline, cache_key):
         _need(stat.S_ISDIR(root.lstat().st_mode) and not _reparse(root.lstat()), 'unsafe candidate cache root')

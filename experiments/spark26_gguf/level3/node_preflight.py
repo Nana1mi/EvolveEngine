@@ -19,7 +19,9 @@ from evolveengine.v3_harness import canonical, digest
 from evolveengine.v3_level3_build import BuildLimits, NativeBuildBackend, compare_cold_builds, IMAGE
 from evolveengine import v3_level3_eos as eos
 from evolveengine.v3_level3_collect import LONG_CTX_CASE, MEMORY_STAGES, QUALITY_CASES, QualityCollector, TimingCollector, source_bytes, write
-from evolveengine.v3_level3_deploy import BF16_WORKBUDDY_64K, BF16_WORKBUDDY_64K_V2, WORKBUDDY_PROFILES, GRAPH_PROFILES, DockerService, ServiceSpec
+from evolveengine.v3_level3_deploy import (
+    BF16_WORKBUDDY_64K, BF16_WORKBUDDY_64K_V2, BF16_WORKBUDDY_64K_V3, WORKBUDDY_PROFILES, GRAPH_PROFILES, DockerService, ServiceSpec,
+)
 from evolveengine.v3_level3_evidence import (
     DEV_SCORE_RULE, WORKBUDDY_SCORE_RULE, WORKBUDDY_V2_SCORE_RULE, EvidencePolicy, parse_nvidia_smi_device_memory,
 )
@@ -57,7 +59,7 @@ def fresh(path):
 
 def implementation_pins():
     """Pin the exact hardware-side driver bytes, not just image/workload IDs."""
-    modules = ('artifacts','build','chat_timing','components','component_driver','collect','deploy','diagnostic','evidence','eos','long_ctx','trajectory','trajectory_lane','gb10','lifecycle','run','weight_audit','sampling','sampling_lane','scoring',
+    modules = ('artifacts','assets','build','chat_timing','components','component_driver','collect','deploy','diagnostic','evidence','eos','long_ctx','trajectory','trajectory_lane','gb10','lifecycle','run','weight_audit','sampling','sampling_lane','scoring',
                'source','startup','upload','worker','worker_channel','worker_spool','holdout','workload')
     module_paths = [ROOT/f'evolveengine/v3_level3_{mod}.py' for mod in modules]
     module_paths.extend((ROOT/'evolveengine/v3_provider.py',ROOT/'evolveengine/v3_runner.py',
@@ -101,9 +103,12 @@ def checked_inputs(path, expected, *, allow_legacy=False, split_registration=Non
     if 'eos_contract' in doc:
         expected_keys.add('eos_contract')
         need(registered and doc['eos_contract'] == eos.PROTOCOL, 'unknown development EOS contract')
+    if 'bf16_gb10' in doc:
+        expected_keys.add('bf16_gb10')
+        need(registered and bf16_mode and doc['bf16_gb10'] is True, 'invalid bf16_gb10 registration')
     if 'anchor_long_ctx' in doc:
         expected_keys.update({'anchor_long_ctx', 'anchor_long_ctx_sha256', 'long_ctx_cases', 'long_ctx_cases_sha256'})
-        need(registered and bf16_mode
+        need(registered and bf16_mode and 'eos_contract' in doc
              and SHA.fullmatch(str(doc.get('anchor_long_ctx_sha256', '')))
              and SHA.fullmatch(str(doc.get('long_ctx_cases_sha256', ''))),
              'invalid long-context logprob anchor registration')
@@ -186,17 +191,30 @@ WORKBUDDY_V2_SCENES = {
     'W5': ((12288, 128),) * 20,
     'G64K': ((64000, 64),),
 }
+WORKBUDDY_V3_SCENES = {
+    'W1': ((2048, 3072),),
+    'W2': ((16384, 256),),
+    'W3': ((12288, 2048),) * 8,
+    'W4': ((12288, 2048),) * 6 + ((16384, 2048),) * 2,
+    'W5': ((12288, 2048),) * 20,
+    'G64K': ((64000, 512),),
+}
 WORKBUDDY_V2_SCENE_WARM = {'W3': 2, 'G64K': 0}
 WORKBUDDY_V2_SCENE_TIMED = {'W3': 4, 'W4': 4, 'W5': 2, 'G64K': 1}
+WORKBUDDY_V3_SCENE_TIMED = {'W3': 3, 'W4': 3, 'W5': 2, 'G64K': 1}
 WORKBUDDY_WARM = 1
 WORKBUDDY_TIMED = 2
+
+
+WORKBUDDY_MULTI_PROFILES = (BF16_WORKBUDDY_64K_V2, BF16_WORKBUDDY_64K_V3)
 
 
 def collector_pins(timing_text=None, *, eos_contract=None, anchor_d3_sha256=None, anchor_r1_sha256=None,
                    launch_profile=None, legacy_wb_observer_name=False,
                    anchor_long_ctx_sha256=None, long_ctx_cases_sha256=None):
     plan = json.loads((DEV/'plan.json').read_bytes())
-    wb_v2 = launch_profile == BF16_WORKBUDDY_64K_V2
+    wb_v3 = launch_profile == BF16_WORKBUDDY_64K_V3
+    wb_v2 = launch_profile in WORKBUDDY_MULTI_PROFILES
     wb = launch_profile in WORKBUDDY_PROFILES
     wb_obs = HERE/'observe_workbuddy_timing.py'
     if timing_text is None:
@@ -221,7 +239,10 @@ def collector_pins(timing_text=None, *, eos_contract=None, anchor_d3_sha256=None
         from evolveengine import v3_level3_long_ctx as long_ctx
         rule['long_context'] = dict(anchor_sha256=anchor_long_ctx_sha256, cases_sha256=long_ctx_cases_sha256)
         rule['judge_sha256']['evolveengine/v3_level3_long_ctx.py'] = digest(source_bytes(Path(long_ctx.__file__)))
-    scenes = WORKBUDDY_V2_SCENES if wb_v2 else (WORKBUDDY_SCENES if wb else {k:tuple(map(tuple,v)) for k,v in plan['scenes'].items()})
+    scenes = (WORKBUDDY_V3_SCENES if wb_v3
+              else WORKBUDDY_V2_SCENES if wb_v2
+              else WORKBUDDY_SCENES if wb
+              else {k:tuple(map(tuple,v)) for k,v in plan['scenes'].items()})
     warm_waves = WORKBUDDY_WARM if wb else plan['warm_waves']
     timed_waves = WORKBUDDY_TIMED if wb else plan['timed_waves']
     score_rule = WORKBUDDY_V2_SCORE_RULE if wb_v2 else (WORKBUDDY_SCORE_RULE if wb else DEV_SCORE_RULE)
@@ -232,7 +253,7 @@ def collector_pins(timing_text=None, *, eos_contract=None, anchor_d3_sha256=None
     if wb_v2:
         timing['workbuddy_v2'] = True
         timing['scene_warm_waves'] = dict(WORKBUDDY_V2_SCENE_WARM)
-        timing['scene_timed_waves'] = dict(WORKBUDDY_V2_SCENE_TIMED)
+        timing['scene_timed_waves'] = dict(WORKBUDDY_V3_SCENE_TIMED if wb_v3 else WORKBUDDY_V2_SCENE_TIMED)
     if timing_text is not None:
         timing['input_plan'] = dict(distribution=DISTRIBUTION, corpus_sha256=timing_text['corpus_sha256'],
                                     seed=timing_text['seed'])
@@ -268,7 +289,7 @@ def setup_baseline(root, settings, config_pin):
     text_spec = settings.get('timing_text')
     eos_contract = settings.get('eos_contract')
     bf16_mode = settings.get('model_format') == 'bf16_safetensors'
-    wb_v2 = settings.get('launch_profile') == BF16_WORKBUDDY_64K_V2
+    wb_v2 = settings.get('launch_profile') in WORKBUDDY_MULTI_PROFILES
     wb = settings.get('launch_profile') in WORKBUDDY_PROFILES
     wb_obs = HERE/'observe_workbuddy_timing.py'
     legacy_wb_name = (wb and not wb_v2 and 'observe_workbuddy_timing.py' not in settings['observer_sha256']
@@ -327,16 +348,23 @@ def setup_baseline(root, settings, config_pin):
                        score_rule=timing['score_rule'] if wb else None, workbuddy_sla=wb, workbuddy_v2=wb_v2,
                        scene_warm_waves=timing.get('scene_warm_waves'), scene_timed_waves=timing.get('scene_timed_waves'))
     svc = DockerService(spec,docker=host.docker,diagnostics=root/'service-diagnostics')
-    backend = NativeBuildBackend(root/'build-store',image=settings['build_image'],limits=BuildLimits(**settings['limits']))
+    backend = NativeBuildBackend(
+        root/'build-store',
+        image=settings['build_image'],
+        limits=BuildLimits(**settings['limits']),
+        bf16_gb10=bool(settings.get('bf16_gb10') or settings.get('launch_profile') == BF16_WORKBUDDY_64K_V3),
+    )
     grade = eos.grade if eos_contract else quality
+    grade_kw = dict(d3_manifest=d3_pin, r1_manifest=r1_pin)
+    if eos_contract:
+        grade_kw.update(long_ctx_anchor=lc_anchor, long_ctx_sha256=lc_sha)
     q_obs = quality_files(eos_contract, text_observer=wb_obs if legacy_wb_name else None)
     t_obs = (TIMING if corpus is None else
              ({**TIMING, 'observe_text_timing.py': wb_obs} if legacy_wb_name else
               (WORKBUDDY_TIMING if wb else TEXT_TIMING)))
     collectors = {
         'develop_quality':QualityCollector(host,spec,p,q_obs,rule['observer_sha256'],
-                                           score=lambda rows:grade(rows,d3,r1,d3_manifest=d3_pin,r1_manifest=r1_pin,
-                                                                   long_ctx_anchor=lc_anchor,long_ctx_sha256=lc_sha),
+                                           score=lambda rows:grade(rows,d3,r1,**grade_kw),
                                            rule=rule,long_ctx_cases_bytes=lc_cases_bytes),
         'develop_measure':TimingCollector(host,spec,p,t_obs,
                                           timing['observer_sha256'],input_plan=timing.get('input_plan'),documents=corpus),
@@ -396,6 +424,7 @@ def main():
     inv.add_argument('--runtime-image',default=json.loads((DEV/'plan.json').read_bytes())['image'])
     pins = sub.add_parser('pins',help='show the current collector hashes, without providing approval')
     pins.add_argument('--eos-contract', choices=[eos.PROTOCOL])
+    pins.add_argument('--launch-profile', choices=sorted(GRAPH_PROFILES))
     pins.add_argument('--timing-text', nargs=2, metavar=('CORPUS_SHA256','SEED'))
     trial = sub.add_parser('baseline',help='explicitly run one pinned E0/E0 pair; no Agent, API, or Q/T')
     trial.add_argument('new_report_dir',type=Path)
@@ -407,7 +436,7 @@ def main():
         if args.timing_text:
             need(all(SHA.fullmatch(value) for value in args.timing_text), 'expected hex corpus hash and seed')
             text_spec = dict(zip(('corpus_sha256','seed'), args.timing_text))
-        rule,timing = collector_pins(text_spec, eos_contract=args.eos_contract)
+        rule,timing = collector_pins(text_spec, eos_contract=args.eos_contract, launch_profile=args.launch_profile)
         print(canonical(dict(quality_rule=rule,quality_rule_sha256=digest(canonical(rule)+b'\n'),timing=timing,
                              measure_workload_sha256=digest(canonical(timing)+b'\n'),
                              implementation_sha256=implementation_pins())).decode())

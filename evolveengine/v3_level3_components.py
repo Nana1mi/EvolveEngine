@@ -22,21 +22,25 @@ BUILD_TREE = '_ee_cmake_aot'
 
 def _kind(path):
     from .v3_level3_startup import PATH
-    if path == PATH: return 'runtime'  # host applies this source-identified declaration, not the wheel
+    if path == PATH:
+        return 'runtime'  # host applies this source-identified declaration, not the wheel
     leaf = PurePosixPath(path)
-    if path.startswith(AOT_ROOT + '/csrc/') and leaf.suffix in NATIVE_EXT:
+    if path.startswith((AOT_ROOT + '/csrc/', AOT_ROOT + '/include/')) and leaf.suffix in NATIVE_EXT:
         return 'native'
     if path.startswith('rust/') and leaf.suffix == '.rs' and leaf.name != 'build.rs':
         return 'rust'
     if path.startswith('test/'):
         return 'test'
-    if path.startswith(('python/sglang/srt/', 'python/sglang/kernels/')) and not path.startswith(AOT_ROOT + '/'):
-        if leaf.suffix in ('.py', '.pyi', '.json'):
+    if not path.startswith(('python/', 'rust/', AOT_ROOT + '/')):
+        ext = leaf.suffix.casefold()
+        if ext in ('.md', '.rst') or (ext == '.txt' and leaf.name != 'CMakeLists.txt'
+                                      and not leaf.name.casefold().startswith('requirements')):
+            return 'doc'
+    if path.startswith(('python/sglang/srt/', 'python/sglang/kernels/', 'python/sglang/jit_kernel/',
+                        'python/sglang/utils/', 'python/sglang/lang/')) and not path.startswith(AOT_ROOT + '/'):
+        if leaf.suffix in ('.py', '.pyi', '.json', '.yaml', '.yml', '.triton'):
             return 'python'
-        if path.startswith('python/sglang/kernels/jit/') and leaf.suffix in NATIVE_EXT:
-            return 'python'
-    if path.startswith('python/sglang/jit_kernel/') and not path.startswith(AOT_ROOT + '/'):
-        if leaf.suffix in ('.py', '.pyi', '.json') or leaf.suffix in NATIVE_EXT:
+        if leaf.suffix in NATIVE_EXT:
             return 'python'
     return None
 
@@ -74,7 +78,7 @@ def _compile_parallelism(recipe_jobs, memory_mib, native):
     return min(recipe_jobs, max(1, memory_mib // (12 * 1024))), 1
 
 
-def _commands(changes, args, *, nvcc_threads=1):
+def _commands(changes, args, *, nvcc_threads=1, single_arch_sm100=False):
     steps = {}
     if 'native' in changes.values():
         steps['configure'] = [
@@ -85,9 +89,13 @@ def _commands(changes, args, *, nvcc_threads=1):
             '-DENABLE_CCACHE=ON', f'-DSGL_KERNEL_COMPILE_THREADS={nvcc_threads}', '-DTorch_DIR=' + TORCH_CMAKE,
             *(f'-DFETCHCONTENT_SOURCE_DIR_{name}={path}' for name, path in FETCH_SOURCES),
         ]
-        targets = ['common_ops_sm90_build', 'common_ops_sm100_build']
-        if any(kind == 'native' and not path.startswith(AOT_ROOT + '/csrc/quantization/gguf/')
-               for path, kind in changes.items()):
+        targets = ['common_ops_sm100_build'] if single_arch_sm100 else ['common_ops_sm90_build', 'common_ops_sm100_build']
+        if single_arch_sm100:
+            if any(kind == 'native' and path.startswith(AOT_ROOT + '/csrc/infllm_v2/')
+                   for path, kind in changes.items()):
+                targets.append('infllm_ops')
+        elif any(kind == 'native' and not path.startswith(AOT_ROOT + '/csrc/quantization/gguf/')
+                 for path, kind in changes.items()):
             targets.append('infllm_ops')
         steps['native'] = ['cmake', '--build', '/work/build/aot', '--target', *targets]
     if 'rust' in changes.values():
@@ -165,7 +173,8 @@ def _read_bundle(bundle, expected, cache_dir, modules, limits, deadline, command
     return records, tuple(sorted(caches, key=lambda x: x.path)), times
 
 
-def build_components(backend, request, previous, parent_native, parent, changes, job, deadline):
+def build_components(backend, request, previous, parent_native, parent, changes, job, deadline, *,
+                     single_arch_sm100=False, deps_dir=None, python_deps=(), asset_mounts=()):
     """Host-controlled dispatch, hashing and composition. The Pi guest cannot issue a build recipe."""
     start = monotonic()
     _need(parent_native.environment_sha256 == backend.environment_sha256 and
@@ -176,15 +185,15 @@ def build_components(backend, request, previous, parent_native, parent, changes,
     _, jobs = _recipe(args, backend.limits)
     jobs, nvcc_threads = _compile_parallelism(jobs, backend.limits.memory_mib,
                                                'native' in changes.values())
-    steps = _commands(changes, args, nvcc_threads=nvcc_threads)
+    steps = _commands(changes, args, nvcc_threads=nvcc_threads, single_arch_sm100=single_arch_sm100)
     # A different image, recipe, compiler setting or CMake input starts clean.
     tree_key = digest(canonical(dict(environment=backend.environment_sha256, configure=steps.get('configure'),
                                      component_driver=digest(DRIVER.read_bytes()),
-                                     build_args=args, jobs=jobs)))
+                                     build_args=args, jobs=jobs, single_arch_sm100=single_arch_sm100)))
     expected = set()
     paths = {f.path for f in parent.files}
     if 'native' in steps:
-        expected.update(MAPS)
+        expected.update(('sgl_kernel/sm100/common_ops.abi3.so',) if single_arch_sm100 else MAPS)
         if 'infllm_ops' in steps['native']:
             infllm = {p for p in paths if p.startswith('sgl_kernel/infllm_ops.') and p.endswith('.so')}
             _need(len(infllm) == 1, 'missing parent infllm extension')
@@ -292,7 +301,8 @@ def build_components(backend, request, previous, parent_native, parent, changes,
                 path.write_bytes(data)
                 updates[runtime_path] = RuntimeFile(runtime_path, len(data), digest(data))
             deployment = stage_component_deployment(parent, request.candidate_id, job.name, job/'deployment',
-                                                    modules, updates, deleted)
+                                                    modules, updates, deleted, single_arch_sm100=single_arch_sm100,
+                                                    deps_dir=deps_dir, python_deps=python_deps, asset_mounts=asset_mounts)
             durations['deploy_and_verify'] = round(1000*(monotonic()-began))
     native = ComponentReceipt(request.candidate_id, source_hash, backend.environment_sha256, cache, mode, outcome)
     public = dict(build_mode='component_' + mode, build_ms=round(1000*(monotonic()-start)),

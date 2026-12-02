@@ -28,13 +28,14 @@ from experiments.spark26_gguf.level3.node_preflight import (
 )
 from evolveengine.v3_level3_weight_audit import POLICIES as WEIGHT_AUDITS, POLICY as WEIGHT_AUDIT
 from evolveengine.v3_level3_artifacts import DevelopmentArtifacts
-from evolveengine.v3_level3_worker import NativeWorker, WorkerResult
+from evolveengine.v3_level3_assets import WorkerAssetStore
+from evolveengine.v3_level3_worker import NativeWorker, ObservationUnavailable, WorkerResult
 from evolveengine.v3_level3_collect import QUALITY_CASES, stage_inputs
-from evolveengine.v3_level3_deploy import GRAPH_PROFILES, stage_deployment
+from evolveengine.v3_level3_deploy import BF16_WORKBUDDY_64K_V3, GRAPH_PROFILES, stage_deployment
 from evolveengine.v3_level3_evidence import file_sha256
 from evolveengine.v3_level3_run import SCENES
 from evolveengine.v3_level3_diagnostic import DockerDiagnostic, ENGINEERING_MS, MAX_MS, MIN_MS
-from evolveengine.v3_level3_workload import EXTENDED_PAIRS, profile_inputs
+from evolveengine.v3_level3_workload import EXTENDED_PAIRS, profile_inputs, synthetic_profile_inputs
 from evolveengine.v3_level3_worker_channel import WorkerLease, serve
 
 SCHEMA = 'level3-gb10-engineering-worker-v2'
@@ -162,6 +163,9 @@ def engineering_ceiling(settings, contract_engine, calibration, controls):
     # The stdio admission and authenticated transport can change without
     # changing the build, deployment, observation or host bindings.
     transport = {'experiments/spark26_gguf/level3/worker_stdio.py', 'evolveengine/v3_level3_worker_channel.py'}
+    if controls.get('split_quality'):
+        from experiments.spark26_gguf.level3.live_split_quality import BF16_OVERLAY_CHANGES, OPTIONAL_OVERLAY_CHANGES, OVERLAY_CHANGES
+        transport = transport | OVERLAY_CHANGES | OPTIONAL_OVERLAY_CHANGES | BF16_OVERLAY_CHANGES
     before, after = prior_config['implementation_sha256'], settings['implementation_sha256']
     need(digest(canonical(prior_config)+b'\n') == prior['sha256']
          and prior_config == (settings | {'implementation_sha256': before})
@@ -184,22 +188,27 @@ class EngineeringWorker(NativeWorker):
     """Revalidate and stage the E0 wheel already exercised by this Graph replay."""
     component_builds = True
 
-    def __init__(self, *args, settings, replay_path, profile_artifacts=None, profile_timing=None, **kwargs):
+    def __init__(self, *args, settings, replay_path, profile_artifacts=None, profile_timing=None,
+                 host_asset_cache=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.settings = settings
         self.replay_path = replay_path
         self.artifacts = DevelopmentArtifacts()
         self.published_diagnostics = set()
+        self.published_build_logs = set()
         self.profile_timing = profile_timing
         self.profiles = {}
+        cache_dir = Path('/var/tmp/ee-l3-host-asset-cache') if host_asset_cache is None else Path(host_asset_cache)
+        self.asset_store = WorkerAssetStore(self.root / 'controlled-assets', host_cache=cache_dir)
+        self.asset_resolver = self.asset_store.resolve_for_engine
         if profile_artifacts is not None:
             manifest = Path(profile_artifacts['manifest'])
             entries = control_run.read_pinned(manifest,profile_artifacts['sha256'],cap=65536)
             self.artifacts.import_profile(manifest.parent, entries)
 
     def artifact_query(self, **args):
-        # Only diagnostic stdout/stderr reach this publication lane. Judge inputs,
-        # raw quality measurements, controller files and held-out data never do.
+        # Only diagnostic stdout/stderr and sanitized build error logs reach this publication lane.
+        # Judge inputs, raw quality measurements, controller files and held-out data never do.
         for receipt,(result,root) in self.diagnostics.items():
             if receipt in self.published_diagnostics:
                 continue
@@ -208,6 +217,12 @@ class EngineeringWorker(NativeWorker):
                     self.artifacts.publish(root/('observer.'+name), kind='diagnostic_'+name,
                                            label='diagnostic '+receipt[:12]+' '+name, expected=expected)
             self.published_diagnostics.add(receipt)
+        for build_ev, (log_path, expected) in self.build_logs.items():
+            if build_ev in self.published_build_logs:
+                continue
+            self.artifacts.publish(log_path, kind='build_log',
+                                   label='build ' + build_ev[:12] + ' log', expected=expected)
+            self.published_build_logs.add(build_ev)
         return self.artifacts.query(**args)
 
     def profile(self, engine, build, cap, workload):
@@ -218,7 +233,8 @@ class EngineeringWorker(NativeWorker):
         need(timing is not None and cap >= 420000 and not self.quarantined, 'profile lane unavailable')
         need(build.operation == 'develop_build' and build.status == 'built' and build.engine == engine.digest
              and self.verify(build), 'profiling requires a verified deployment')
-        need(type(workload) is dict and workload.keys() <= {'scenes','windows','inputs'}, 'invalid profile workload')
+        need(type(workload) is dict and workload.keys() <= {'scenes','windows','warm_waves','inputs','synthetic'}
+             and not ('inputs' in workload and 'synthetic' in workload), 'invalid profile workload')
         deployment = self.deployments[build.evidence]
         began = monotonic()
         deadline = began + cap/1000
@@ -228,44 +244,127 @@ class EngineeringWorker(NativeWorker):
             plan = json.loads(timing.workload)
             scenes = workload.get('scenes', list(plan['scenes']))
             count = workload.get('windows', 1)
+            max_timed = max(plan['timed_waves'], max((plan.get('scene_timed_waves') or {}).values(), default=0))
             need(type(scenes) is list and scenes and all(type(s) is str and s in plan['scenes'] for s in scenes)
-                 and len(set(scenes)) == len(scenes) and type(count) is int and 1 <= count <= plan['timed_waves'],
+                 and len(set(scenes)) == len(scenes) and type(count) is int and 1 <= count <= max_timed,
                  'invalid profile scenes or windows')
+            warm = workload.get('warm_waves')
+            if warm is None:
+                warm = 1 if ('synthetic' in workload and any(s in ('W3', 'W4', 'W5') for s in scenes)) else 0
+            need(type(warm) is int and 0 <= warm <= 4, 'invalid profile warm_waves')
+            total_waves = warm + count
             custom = workload.get('inputs')
             if custom is not None:
                 need(type(custom) is dict and set(custom) == set(scenes), 'custom inputs must match profile scenes')
                 for scene in scenes:
                     waves = custom[scene]
                     shape = plan['scenes'][scene]
-                    need(type(waves) is list and len(waves) == count, 'invalid profile request window count')
+                    need(type(waves) is list and len(waves) == total_waves, 'invalid profile request window count')
                     for wave in waves:
                         need(type(wave) is list and len(wave) == len(shape), 'invalid profile request count')
                         for ids, (length, _) in zip(wave, shape):
                             need(type(ids) is list and len(ids) == length and
                                  all(type(t) is int and 0 <= t < 131072 for t in ids), 'invalid profile token IDs')
                 inputs = custom
+            elif 'synthetic' in workload:
+                inputs = synthetic_profile_inputs(
+                    timing.schedule.documents,
+                    {s: plan['scenes'][s] for s in scenes},
+                    total_waves,
+                    timing.schedule.seed,
+                    spec=workload['synthetic'],
+                    chat=getattr(timing, 'chat_schedule', None),
+                )
             else:
                 inputs = profile_inputs(timing.schedule.documents, {s:plan['scenes'][s] for s in scenes},
-                                        count, timing.schedule.seed, getattr(timing, 'chat_schedule', None))
-            plan.update(scenes={s: plan['scenes'][s] for s in scenes}, warm_waves=0, timed_waves=count)
+                                        total_waves, timing.schedule.seed, getattr(timing, 'chat_schedule', None))
+            plan.update(scenes={s: plan['scenes'][s] for s in scenes}, warm_waves=warm, timed_waves=count)
+            plan.pop('scene_warm_waves', None)
+            plan.pop('scene_timed_waves', None)
             plan.pop('w3_visible_answer',None)
             plan.pop('replay_protocol',None)  # no raw timing-output witnesses in publishable diagnostics
             traffic = root / 'inputs'
             stage_inputs(traffic, {**timing.files, 'workload.json':canonical(plan), 'inputs.json':canonical(inputs)})
             script = 'observe_workbuddy_timing.py' if 'observe_workbuddy_timing.py' in timing.files else 'observe_text_timing.py'
+            prof_duration = min(420, max(DURATION, cap // 1000 - 180))
             service = ProfileService(timing.service_spec, mode='e0_graph', docker=timing.host.docker,
-                                     diagnostics=root/'service-diagnostics')
+                                     diagnostics=root/'service-diagnostics', duration=prof_duration)
             with self.exclusive(deadline), service.start(deployment, 'ee-l3-job-'+root.name, deadline) as live:
-                timing.observer(live, traffic, root, min(deadline-90, began+DURATION-5),
-                                script=script)
+                raw_obs = timing.observer(live, traffic, root, min(deadline-90, began+prof_duration-5),
+                                          script=script)
                 service.collect_trace(live, root, deadline)
             manifest = root/'development-artifacts.json'
             files = json.loads(manifest.read_bytes())
             self.artifacts.import_profile(root, files)
+            wave_summary = dict(warm_waves=warm, timed_waves=count, scenes={})
+            try:
+                import statistics
+                from evolveengine.v3_level3_evidence import _summarize_decode_curve
+                by_scene = {}
+                curves_by_scene = {}
+                for line in raw_obs.splitlines():
+                    if not line.strip():
+                        continue
+                    row = json.loads(line)
+                    if not isinstance(row, dict) or not row.get('timed'):
+                        continue
+                    sname = row.get('scene')
+                    if isinstance(sname, str):
+                        rlist = row.get('requests') or ()
+                        by_scene.setdefault(sname, []).extend(rlist)
+                        if isinstance(row.get('decode_curve'), list) and rlist:
+                            curves_by_scene.setdefault(sname, []).append((len(rlist), row['decode_curve']))
+                for sname, reqs in by_scene.items():
+                    if not reqs:
+                        continue
+                    outs = [int(r['output']) for r in reqs if type(r.get('output')) is int]
+                    cached = [float(r['cached_tokens']) for r in reqs if type(r.get('cached_tokens')) in (int, float)]
+                    ttfts = [(r['first_ns'] - r['start_ns']) / 1e6 for r in reqs
+                             if type(r.get('first_ns')) is int and type(r.get('start_ns')) is int and r['first_ns'] >= r['start_ns']]
+                    tpots = [(r['last_ns'] - r['first_ns']) / (1e6 * (r['output'] - 1)) for r in reqs
+                             if type(r.get('last_ns')) is int and type(r.get('first_ns')) is int
+                             and type(r.get('output')) is int and r['output'] > 1 and r['last_ns'] >= r['first_ns']]
+                    chunks = [float(r['chunk_p95_ms']) for r in reqs if type(r.get('chunk_p95_ms')) in (int, float)]
+                    itls = [float(r['p95_itl_ms']) for r in reqs if type(r.get('p95_itl_ms')) in (int, float)]
+                    q_rows = [r['progress_tpot_quartiles_ms'] for r in reqs
+                              if isinstance(r.get('progress_tpot_quartiles_ms'), list)
+                              and len(r['progress_tpot_quartiles_ms']) == 4]
+                    entry = dict(
+                        requests=len(reqs),
+                        output_tokens=sum(outs),
+                        unfinished_count=sum(1 for r in reqs if not r.get('stream_complete', True)),
+                    )
+                    if any('finish_reason' in r for r in reqs):
+                        entry['truncation_rate'] = round(sum(1 for r in reqs if r.get('finish_reason') == 'length') / len(reqs), 4)
+                    if cached:
+                        entry['cached_tokens_mean'] = round(statistics.mean(cached), 2)
+                    if ttfts:
+                        entry['ttft_ms'] = round(statistics.median(ttfts), 3)
+                    if tpots:
+                        entry['tpot_ms'] = round(statistics.median(tpots), 3)
+                    if chunks:
+                        entry['chunk_p95_ms'] = round(statistics.median(chunks), 3)
+                    if itls:
+                        entry['p95_itl_ms'] = round(statistics.median(itls), 3)
+                    if q_rows:
+                        entry['progress_tpot_quartiles_ms'] = [
+                            round(statistics.median(q[idx] for q in q_rows), 3) for idx in range(4)
+                        ]
+                    if sname in curves_by_scene:
+                        c_summaries = [_summarize_decode_curve(cv, n_l) for n_l, cv in curves_by_scene[sname]]
+                        for k in ('active_decode_mean', 'full_batch_per_lane_tps', 'tail_batch_per_lane_tps'):
+                            vals = [cs[k] for cs in c_summaries if k in cs]
+                            if vals:
+                                entry[k] = round(statistics.median(vals), 3)
+                        entry['decode_concurrency_curve'] = curves_by_scene[sname][-1][1]
+                    wave_summary['scenes'][sname] = entry
+            except (ValueError, TypeError, KeyError):
+                pass
             data = dict(non_scoring=True, artifacts=files['files'], manifest_sha256=file_sha256(manifest),
-                        workload_sha256=digest(canonical(dict(plan=plan, inputs=inputs))), verified_removed=True)
+                        workload_sha256=digest(canonical(dict(plan=plan, inputs=inputs))),
+                        wave_summary=wave_summary, verified_removed=True)
             status = 'completed_non_scoring'
-        except (ValueError, OSError) as exc:
+        except (ValueError, OSError, ObservationUnavailable, TimeoutError) as exc:
             from evolveengine.v3_level3_build import CleanupUncertain
             if isinstance(exc, CleanupUncertain):
                 self.quarantined = True
@@ -317,7 +416,7 @@ class EngineeringWorker(NativeWorker):
             need(record['build_evidence'] == archived['evidence'], 'Graph replay used another build')
         job = self.root/('job-'+token_hex(12))
         job.mkdir(mode=0o700)
-        deployment = stage_deployment(native, job/'deployment')
+        deployment = stage_deployment(native, job/'deployment', single_arch_sm100=self.single_arch_sm100)
         need(deployment.identity == archived['data']['deployment'], 'archived E0 deployment differs')
         elapsed = round((monotonic()-started)*1000)
         need(elapsed <= cap, 'E0 artifact verification exceeded its operation limit')
@@ -410,6 +509,10 @@ def make_worker(root, settings, registration, lease, lease_pin, *, scope, contro
                 quality.policy = replace(quality.policy, sampling_required=quality.sampling_enabled)
     worker = worker_type(root/'development',contract,backend,svc,exclusive=pinned,diagnostic=diagnostic,
                          collect=lambda op,*a,**kw:collectors[op](op,*a,**kw), **options)
+    if getattr(worker, 'asset_store', None) is None:
+        worker.asset_store = WorkerAssetStore(worker.root / 'controlled-assets',
+                                              host_cache=Path('/var/tmp/ee-l3-host-asset-cache'))
+        worker.asset_resolver = worker.asset_store.resolve_for_engine
     if controls and controls.get('chat_workload'):
         from evolveengine.v3_level3_eos import grade
         from evolveengine.v3_level3_trajectory_lane import TrajectoryCollector, scripts

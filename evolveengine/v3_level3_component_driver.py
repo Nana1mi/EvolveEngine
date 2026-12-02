@@ -55,7 +55,8 @@ def main():
     out.write(b'level3-component-v1\n')
     native = root / 'build/aot'
     if 'native' in phases:
-        for variant in ('sm90', 'sm100'):
+        variants = [v for v in ('sm90', 'sm100') if f'common_ops_{v}_build' in phases['native']]
+        for variant in variants:
             path = native / variant / 'common_ops.abi3.so'
             emit('module', f'sgl_kernel/{variant}/{path.name}', path)
         if 'infllm_ops' in phases['native']:

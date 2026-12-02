@@ -120,12 +120,14 @@ def run_bf16(root, baseline_path, authorization_path, authorization_pin):
     contract, e0, worker = w.make_worker(n.fresh(root/'worker'), cfg, reg, lease, authorization_pin,
                                          scope=scope, controls=controls)
     has_long_ctx = 'anchor_long_ctx' in cfg
-    from evolveengine.v3_level3_deploy import BF16_WORKBUDDY_64K_V2
-    is_wb_v2 = cfg.get('launch_profile') == BF16_WORKBUDDY_64K_V2
-    engines = bf16_controls.make(contract, include_long_ctx=has_long_ctx)
+    from evolveengine.v3_level3_deploy import BF16_WORKBUDDY_64K_V2, BF16_WORKBUDDY_64K_V3
+    is_wb_v3 = cfg.get('launch_profile') == BF16_WORKBUDDY_64K_V3
+    is_wb_v2 = cfg.get('launch_profile') in (BF16_WORKBUDDY_64K_V2, BF16_WORKBUDDY_64K_V3)
+    engines = bf16_controls.make(contract, include_long_ctx=has_long_ctx, include_spec_fault=is_wb_v3)
     order = (
-        (*BF16_ORDER, 'longctx_pos-build', 'longctx_pos-quality', 'longctx_fault-build', 'longctx_fault-quality')
-        if has_long_ctx else BF16_ORDER
+        (*BF16_ORDER,
+         *(('longctx_pos-build', 'longctx_pos-quality', 'longctx_fault-build', 'longctx_fault-quality') if has_long_ctx else ()),
+         *(('spec_fault-build', 'spec_fault-quality') if is_wb_v3 else ()))
     )
     n.need(engines['base'] == e0 and worker.trajectory_e0.identity == registered['teacher'],
            'BF16 control engine or independent teacher changed')
@@ -155,7 +157,7 @@ def run_bf16(root, baseline_path, authorization_path, authorization_pin):
         pins[name] = write(root/(name + '.json'), dict(verified=verified, result=asdict(result)))
         rows[name] = result
         check_bf16(name, result.status, result.data, verified, registered, ref['sha256'], cal,
-                   has_long_ctx=has_long_ctx, workbuddy_v2=is_wb_v2)
+                   has_long_ctx=has_long_ctx, workbuddy_v2=is_wb_v2, workbuddy_v3=is_wb_v3)
     scan = weights.static_scan(contract.base, engines['lowprec'].edits)
     n.need(any('conversion_near_persistent_storage' in x['hints'] for x in scan['locations']),
            'BF16 low-precision weight negative was not flagged by static scan')
@@ -164,10 +166,11 @@ def run_bf16(root, baseline_path, authorization_path, authorization_pin):
         schema=BF16_SCHEMA, plan=plan, receipts=pins, lowprec_scan=scan_pin, holdout=False, paid_calls=0))
 
 
-def check_bf16(name, status, data, verified, registered, split_pin, cal, *, has_long_ctx=False, workbuddy_v2=False):
+def check_bf16(name, status, data, verified, registered, split_pin, cal, *, has_long_ctx=False, workbuddy_v2=False,
+               workbuddy_v3=False):
     from evolveengine.v3_level3_collect import LONG_CTX_CASE
     expected = ('built' if name.endswith('-build') else 'observed' if name.endswith('-measure')
-                else 'violation' if name in ('fault-quality', 'longctx_fault-quality') else 'valid')
+                else 'violation' if name in ('fault-quality', 'longctx_fault-quality', 'spec_fault-quality') else 'valid')
     n.need(verified is True and status == expected, 'unexpected ' + name + ' result; no replacement')
     if name.endswith('-build'):
         return
@@ -176,13 +179,16 @@ def check_bf16(name, status, data, verified, registered, split_pin, cal, *, has_
         if workbuddy_v2:
             from types import SimpleNamespace
             from evolveengine.v3_level3_run import compare_dev
-            from evolveengine.v3_level3_scoring import WORKBUDDY_V2_REPLAY_SCENES
+            from evolveengine.v3_level3_scoring import (
+                GUARDRAIL_KEYS, GUARDRAIL_KEYS_V3, WORKBUDDY_V2_REPLAY_SCENES, WORKBUDDY_V3_VERSION,
+            )
             n.need(set(data.get('scenes') or {}) == set(WORKBUDDY_V2_REPLAY_SCENES),
-                   'BF16 WorkBuddy v2 public measure receipt missing required scenes')
+                   'BF16 WorkBuddy v2/v3 public measure receipt missing required scenes')
             stub = SimpleNamespace(operation='develop_measure', status='observed', evidence='0' * 64, data=data)
-            comp = compare_dev(stub, stub)
-            n.need(set(comp.get('guardrail_ratios') or {}) == {'w4_cold_e2e', 'g64k_ttft', 'g64k_decode', 'p95_itl'},
-                   'BF16 WorkBuddy v2 public measure receipt missing verified guardrails')
+            comp = compare_dev(stub, stub, scoring_version=WORKBUDDY_V3_VERSION if workbuddy_v3 else None)
+            expected_g = set(GUARDRAIL_KEYS_V3 if workbuddy_v3 else GUARDRAIL_KEYS)
+            n.need(set(comp.get('guardrail_ratios') or {}) == expected_g,
+                   'BF16 WorkBuddy v2/v3 public measure receipt missing verified guardrails')
         return
     row = data['trajectory_screen']
     expected_cases = set((*QUALITY_CASES[:2], *SPLIT_CASES, *((LONG_CTX_CASE,) if has_long_ctx else ())))
@@ -200,17 +206,26 @@ def check_bf16(name, status, data, verified, registered, split_pin, cal, *, has_
     elif name == 'longctx_fault-quality':
         n.need(data['case_outcomes'][LONG_CTX_CASE] == 'fail',
                'BF16 long-context fault was not caught by 16K/64K logprob gate')
+    elif name == 'spec_fault-quality':
+        n.need(data['case_outcomes']['autoregressive_full_vocab'] == 'fail',
+               'BF16 speculative verification fault was not caught by trajectory quality gate')
     else:
         n.need(set(data['case_outcomes'].values()) == {'pass'}, name + ' lacked complete witnesses')
 
 
-def verify_bf16(root, acceptance, *, baseline, cal, split_pin, registered, has_long_ctx=False, workbuddy_v2=False):
+def verify_bf16(root, acceptance, *, baseline, cal, split_pin, registered, has_long_ctx=False, workbuddy_v2=False,
+                workbuddy_v3=False):
     """Controller side verification for unified BF16 split controls."""
     order = (
-        (*BF16_ORDER, 'longctx_pos-build', 'longctx_pos-quality', 'longctx_fault-build', 'longctx_fault-quality')
-        if has_long_ctx else BF16_ORDER
+        (*BF16_ORDER,
+         *(('longctx_pos-build', 'longctx_pos-quality', 'longctx_fault-build', 'longctx_fault-quality') if has_long_ctx else ()),
+         *(('spec_fault-build', 'spec_fault-quality') if workbuddy_v3 else ()))
     )
-    expected_ids = {'base', 'positive', 'fault', 'lowprec', *(('longctx_pos', 'longctx_fault') if has_long_ctx else ())}
+    expected_ids = {
+        'base', 'positive', 'fault', 'lowprec',
+        *(('longctx_pos', 'longctx_fault') if has_long_ctx else ()),
+        *(('spec_fault',) if workbuddy_v3 else ()),
+    }
     n.need(set(acceptance) == {'schema', 'plan', 'receipts', 'lowprec_scan', 'holdout', 'paid_calls'}
            and acceptance['schema'] == BF16_SCHEMA and acceptance['holdout'] is False
            and acceptance['paid_calls'] == 0 and set(acceptance['receipts']) == set(order)
@@ -224,13 +239,13 @@ def verify_bf16(root, acceptance, *, baseline, cal, split_pin, registered, has_l
            and len(set(p['identities'].values())) == len(expected_ids), 'BF16 split control plan changed')
     started, services = {}, set()
     for name in order:
-        d = split.read(root/(name + '.json'), acceptance['receipts'][name], cap=2 << 20)
+        d = split.read(root/(name + '.json'), acceptance['receipts'][name], cap=8 << 20)
         r = d['result']
         arm, action = name.split('-')
         n.need(r['operation'] == 'develop_' + action and r['engine'] == p['identities'][arm]
                and 0 < r['node_ms'] and split.pin(r['evidence']), 'invalid BF16 control receipt')
         check_bf16(name, r['status'], r['data'], d['verified'], registered, split_pin, cal,
-                   has_long_ctx=has_long_ctx, workbuddy_v2=workbuddy_v2)
+                   has_long_ctx=has_long_ctx, workbuddy_v2=workbuddy_v2, workbuddy_v3=workbuddy_v3)
         if action == 'quality':
             row = r['data']['trajectory_screen']
             n.need(r['build'] == started[arm] and row['engine'] == r['engine'] and row['service'] not in services

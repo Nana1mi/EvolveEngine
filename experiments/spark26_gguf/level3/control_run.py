@@ -56,7 +56,7 @@ def _int(s):
     return type(s) is int and s > 0
 
 
-def read_pinned(path, pin, cap=256*1024):
+def read_pinned(path, pin, cap=8*MIB):
     need(_sha(pin) and path.resolve(strict=True)==path and path.is_file() and path.stat().st_size<=cap,
          'registered input path or size is invalid')
     raw = path.read_bytes()

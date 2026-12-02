@@ -328,7 +328,10 @@ def main():
             parser.error('memoization witness requires a verified stale output difference')
     contract = (SourceContract.acquire_spark26_e0(args.archive, ROOT) if args.archive
                 else SourceContract({PY:b'# local runtime fixture\n'}))
-    tokenizer = Path(os.environ['LOCALAPPDATA'])/'EvolveEngine/deepseek-flash-1017-08c8657f-offline'
+    from evolveengine.v3_level3_assets import default_state_dir
+    tokenizer = Path(os.environ['EE_TOKENIZER_DIR']) if os.environ.get('EE_TOKENIZER_DIR') else (
+        default_state_dir() / 'deepseek-flash-1017-08c8657f-offline'
+    )
     run(args.output, contract, cfg.narrow.PublicPromptCounter(tokenizer), args.scenario,
         research=research, memoization=memoization, objective=args.objective)
 

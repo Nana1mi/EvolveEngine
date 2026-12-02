@@ -69,7 +69,9 @@ def need(ok, why):
         raise ValueError(why)
 
 
-def trace_args(profile, mode, *, model_format='gguf'):
+def trace_args(profile, mode, *, model_format='gguf', duration=DURATION):
+    need(type(duration) is int and 60 <= duration <= 600, 'invalid profiler capture duration')
+    opts = tuple(f'--duration={duration}' if arg.startswith('--duration=') else arg for arg in SOFTWARE_TRACE_OPTIONS)
     if mode == 'native_positive':
         need(profile in GRAPH_PROFILES, 'Native fixture requires a registered runtime profile')
         # The separately profiled control reuses the verified build. Eager CUDA
@@ -77,7 +79,7 @@ def trace_args(profile, mode, *, model_format='gguf'):
         # Stop collection without signaling the server process group. The
         # host removes the disposable container after exporting the trace.
         options = tuple('--kill=none' if arg == '--kill=sigterm' else arg
-                        for arg in SOFTWARE_TRACE_OPTIONS)
+                        for arg in opts)
         base_launch = launch_args(SimpleNamespace(launch_profile='diagnostic_eager', model_format=model_format))
         return (*options, '--', 'python', *base_launch)
     if mode == 'e0':
@@ -88,7 +90,7 @@ def trace_args(profile, mode, *, model_format='gguf'):
     launch = launch_args(SimpleNamespace(launch_profile=profile, model_format=model_format))
     # Collect device execution for each whole host-launched graph. The GB10
     # hardware-only trace captured host submissions but lacked the device rows.
-    return (*SOFTWARE_TRACE_OPTIONS, '--cuda-graph-trace=graph:host-only', '--', 'python', *launch)
+    return (*opts, '--cuda-graph-trace=graph:host-only', '--', 'python', *launch)
 
 
 def validate_profile_container(raw, deployment, spec, name, cmd):
@@ -102,11 +104,12 @@ def validate_profile_container(raw, deployment, spec, name, cmd):
 
 class ProfileService(DockerService):
     """Separate job container; never used by develop_measure or by the Agent."""
-    def __init__(self, spec, *, mode, docker, diagnostics):
+    def __init__(self, spec, *, mode, docker, diagnostics, duration=DURATION):
         super().__init__(spec, docker=docker, diagnostics=diagnostics)
         self.mode=mode
         self.command = ('-c', KEEP_REPORT, 'ee-fixed-profile', NSYS,
-                        *trace_args(spec.launch_profile, mode, model_format=getattr(spec, 'model_format', 'gguf')))
+                        *trace_args(spec.launch_profile, mode, model_format=getattr(spec, 'model_format', 'gguf'),
+                                    duration=duration))
 
     def call_checked(self, deadline, *argv, max_seconds=25):
         timeout = min(max_seconds,deadline-monotonic())

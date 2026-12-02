@@ -39,6 +39,36 @@ def _get(url, maximum):
     return data
 
 
+def _semver_tuple(ver):
+    m = re.match(r'^([0-9]+)\.([0-9]+)\.([0-9]+)', ver.strip())
+    return tuple(int(g) for g in m.groups()) if m else None
+
+
+def _satisfies_simple_range(version, spec):
+    """Best-effort semver range compatibility check for clear lock conflict diagnostics."""
+    v = _semver_tuple(version)
+    if v is None or not isinstance(spec, str):
+        return True
+    s = spec.strip()
+    if not s or s == '*' or s == 'latest' or '||' in s or ' - ' in s or s.startswith(('npm:', 'http:', 'https:', 'git', 'file:')):
+        return True
+    if s.startswith('^'):
+        t = _semver_tuple(s[1:])
+        if t is None:
+            return True
+        if t[0] > 0:
+            return v[0] == t[0] and v >= t
+        if t[1] > 0:
+            return v[0] == 0 and v[1] == t[1] and v >= t
+        return v == t
+    if s.startswith('~'):
+        t = _semver_tuple(s[1:])
+        return True if t is None else (v[0] == t[0] and v[1] == t[1] and v >= t)
+    if re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.+-]+)?', s):
+        return version == s
+    return True
+
+
 def fetch(artifact_store, name, version):
     _need(type(name) is str and NAME.fullmatch(name) and type(version) is str and VERSION.fullmatch(version),
           'expected a public npm package and exact version')
@@ -53,9 +83,10 @@ def fetch(artifact_store, name, version):
     while not page['committed']:
         offset = page['next_offset']
         page = artifact_store.put(address,len(package),offset,b64encode(package[offset:offset+(192<<10)]).decode('ascii'))
+    deps = metadata.get('dependencies', {}) or {}
     row = dict(name=name, version=version, identity=address, url=dist['tarball'],
                registry_integrity=dist['integrity'], license=metadata.get('license'),
-               dependencies=metadata.get('dependencies', {}))
+               dependencies=deps)
     proof = artifact_store.root / f'{address}.npm.json'
     wire = canonical(row)+b'\n'
     if proof.exists():
@@ -63,7 +94,25 @@ def fetch(artifact_store, name, version):
     else:
         with proof.open('xb') as out:
             out.write(wire)
-    return row
+    existing = {}
+    for item in sorted(artifact_store.root.glob('*.npm.json')):
+        try:
+            doc = json.loads(item.read_bytes())
+            existing.setdefault(doc['name'], []).append(doc['version'])
+        except (OSError, ValueError, KeyError):
+            continue
+    unfetched = {dep: spec for dep, spec in deps.items() if dep not in existing}
+    conflicts = {
+        dep: {'required': spec, 'fetched_versions': sorted(set(existing[dep]))}
+        for dep, spec in deps.items()
+        if dep in existing and not any(_satisfies_simple_range(v, spec) for v in existing[dep])
+    }
+    enriched = dict(row)
+    if unfetched:
+        enriched['unfetched_dependencies'] = unfetched
+    if conflicts:
+        enriched['version_conflict_hints'] = conflicts
+    return enriched
 
 
 def stage(snapshot, destination, assets):
@@ -107,4 +156,14 @@ def stage(snapshot, destination, assets):
                         dest.write(block)
         manifest = json.loads((target/'package.json').read_bytes())
         _need((manifest['name'],manifest['version']) == (name,version), 'locked npm manifest identity differs')
-        _need(set(manifest.get('dependencies', {})) <= locked.keys(), 'transitive npm dependency needs an explicit lock entry')
+        req_deps = manifest.get('dependencies', {}) or {}
+        missing_deps = {dep: spec for dep, spec in req_deps.items() if dep not in locked}
+        _need(not missing_deps,
+              'transitive npm dependency needs an explicit lock entry: '
+              + ', '.join(f'{k}@{v}' for k, v in sorted(missing_deps.items()))[:180])
+        bad_versions = [
+            f'{dep} (locked {locked[dep]}, {name}@{version} requires {spec})'
+            for dep, spec in sorted(req_deps.items())
+            if not _satisfies_simple_range(locked[dep], spec)
+        ]
+        _need(not bad_versions, 'npm lock version conflict: ' + '; '.join(bad_versions)[:180])
