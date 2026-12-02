@@ -57,10 +57,14 @@ def execution_timeline(root, result, *, started_utc_ns=None):
     if started_utc_ns is None:
         missing.add('Worker wall clock anchor')
     else:
-        for index, job in enumerate(result['jobs'], 1):
+        live_index = 0
+        for job in result['jobs']:
+            if job.get('inherited'):
+                continue
+            live_index += 1
             directory = root / 'worker-operations'
-            start = json.loads((directory / f'{index:05d}-reserved.json').read_bytes())
-            end = json.loads((directory / f'{index:05d}-transport.json').read_bytes())
+            start = json.loads((directory / f'{live_index:05d}-reserved.json').read_bytes())
+            end = json.loads((directory / f'{live_index:05d}-transport.json').read_bytes())
             phase_data = {key: value for key, value in job.get('data', {}).items()
                           if key.endswith('phase_ms') or key.endswith('phases_ms')}
             lane = job['operation'].removeprefix('develop_').capitalize()

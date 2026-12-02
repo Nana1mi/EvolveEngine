@@ -347,7 +347,7 @@ def controller_pins():
                'v3_level3_delivery.py', 'v3_level3_dependencies.py',
                'v3_level3_deploy.py', 'v3_level3_diagnostic.py',
                'v3_level3_evidence.py', 'v3_level3_gb10.py', 'v3_level3_worker.py',
-               'v3_level3_guest.py', 'v3_level3_history.py', 'v3_level3_holdout.py', 'v3_level3_lifecycle.py', 'v3_level3_research.py',
+               'v3_level3_guest.py', 'v3_level3_history.py', 'v3_level3_holdout.py', 'v3_level3_inherit.py', 'v3_level3_lifecycle.py', 'v3_level3_policy.py', 'v3_level3_research.py',
                'v3_level3_web_research.py',
                'v3_level3_run.py', 'v3_level3_sampling.py', 'v3_level3_trace.py', 'v3_level3_trajectory.py', 'v3_level3_trajectory_lane.py', 'v3_level3_startup.py', 'v3_level3_scoring.py', 'v3_level3_source.py', 'v3_level3_upload.py', 'v3_level3_worker_ssh.py',
                'v3_level3_worker_channel.py', 'v3_level3_worker_spool.py', 'v3_level3_workload.py')
@@ -808,9 +808,13 @@ class TimedWorker:
 
 
 def trajectory(result, operation_records):
-    node, points = 0, []
-    for i, row in enumerate(result['jobs'], 1):
-        base = f'{i:05d}'
+    node, points, live_index = 0, [], 0
+    for row in result['jobs']:
+        if row.get('inherited'):
+            node += row.get('node_ms', row['reserved_ms'])
+            continue
+        live_index += 1
+        base = f'{live_index:05d}'
         recorded = json.loads((operation_records/f'{base}-reserved.json').read_bytes())
         ended = json.loads((operation_records/f'{base}-transport.json').read_bytes())
         need(recorded['operation'] == row['operation'] and recorded['engine'] == row['engine'] and
@@ -849,6 +853,8 @@ def interrupted_jobs(path):
                 need(type(amount) is int and amount > 0, 'invalid archived Worker reservation')
                 jobs.append(dict(reserved_ms=amount, engine=event['engine'], operation=event['worker_operation']))
             elif operation == 'worker_settled':
+                if event.get('inherited'):
+                    continue
                 row = journal.get('level3_worker_result', event['result_object'])
                 need(bool(jobs) and 'node_ms' not in jobs[-1] and row['evidence'] == event['evidence'] and
                      (row['operation'], row['engine']) == (jobs[-1]['operation'], jobs[-1]['engine']) and
@@ -868,7 +874,8 @@ def worker_cost(result, journal_path):
         return dict(source='unavailable', error=type(exc).__name__, charged_node_ms=None)
     return dict(source='terminal_result' if result is not None else 'durable_journal',
                 charged_node_ms=settled + unresolved, settled_node_ms=settled,
-                unsettled_node_reservation_ms=unresolved, reserved_operations=len(jobs))
+                unsettled_node_reservation_ms=unresolved,
+                reserved_operations=sum(1 for row in jobs if not row.get('inherited')))
 
 
 def model_usage(leases):

@@ -919,6 +919,52 @@ class ObservatoryContinuousLineageTests(unittest.TestCase):
             self.assertEqual(doc['lineage_runs'], ['run-v3', 'run-v31'])
             self.assertEqual(len(doc['transitions']), 1)
 
+    def test_launch_live_trajectory_timeline_and_pins_handle_inherited_jobs(self):
+        import sys as _sys
+        l3_dir = str(Path(__file__).resolve().parents[1] / 'experiments/spark26_gguf/level3')
+        if l3_dir not in _sys.path:
+            _sys.path.insert(0, l3_dir)
+        import launch_live
+        import render_timeline
+
+        pins = launch_live.controller_pins()
+        self.assertIn('evolveengine/v3_level3_inherit.py', pins)
+        self.assertIn('evolveengine/v3_level3_policy.py', pins)
+
+        eng = 'a' * 64
+        ev_inh = 'b' * 64
+        ev_live = 'c' * 64
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            wo = root / 'worker-operations'
+            wo.mkdir()
+            (wo / '00001-reserved.json').write_text(json.dumps({
+                'operation': 'develop_build', 'engine': eng, 'cap_ms': 120000, 'elapsed_ms': 1000,
+            }), encoding='utf-8')
+            (wo / '00001-transport.json').write_text(json.dumps({
+                'evidence': ev_live, 'elapsed_ms': 6000,
+            }), encoding='utf-8')
+            result = {
+                'development_reference': 'd' * 64,
+                'node_ms': 4200,
+                'segments': [],
+                'jobs': [
+                    {'operation': 'develop_build', 'engine': eng, 'status': 'built', 'evidence': ev_inh,
+                     'reserved_ms': 0, 'node_ms': 0, 'original_node_ms': 99000, 'inherited': True, 'data': {}},
+                    {'operation': 'develop_build', 'engine': eng, 'status': 'built', 'evidence': ev_live,
+                     'reserved_ms': 120000, 'node_ms': 4200, 'data': {}},
+                ],
+            }
+            traj = launch_live.trajectory(result, wo)
+            self.assertEqual(traj['charged_node_ms'], 4200)
+            self.assertEqual(traj['settled_node_ms'], 4200)
+            wc = launch_live.worker_cost(result, root / 'missing.sqlite3')
+            self.assertEqual(wc['charged_node_ms'], 4200)
+            self.assertEqual(wc['reserved_operations'], 1)
+            tl = render_timeline.execution_timeline(root, result, started_utc_ns=1_000_000_000_000)
+            self.assertEqual(len(tl['spans']), 1)
+            self.assertEqual(tl['spans'][0]['lane'], 'Build')
+
 
 if __name__ == '__main__':
     unittest.main()
