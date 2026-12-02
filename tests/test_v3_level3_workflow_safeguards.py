@@ -806,6 +806,59 @@ class CrossWorkerCertifiedBuildRestoreTests(unittest.TestCase):
             self.assertEqual(out_fb['child_conf']['build_certification']['cold_ancestor_engine'], parent_eng.digest)
             self.assertEqual(out_fb['child_conf']['status'], 'eligible')
 
+    def test_timed_worker_forwards_restore_build_and_reconciles_trajectory(self):
+        l3_dir = str(Path(__file__).resolve().parents[1] / 'experiments/spark26_gguf/level3')
+        if l3_dir not in sys.path:
+            sys.path.insert(0, l3_dir)
+        import launch_live
+        from test_v3_level3_v32_inheritance import FakeLease
+
+        with TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            op_dir = root / 'worker-operations'
+            op_dir.mkdir()
+            contract = SourceContract({'python/sglang/ops/a.py': b'X = 1\n'})
+            eng = contract.from_args({'files': {'python/sglang/ops/a.py': 'X = 2\n'}})
+            w = FakeWorker(contract, env_sha=ENV_A)
+            archived_ev = 'a' * 64
+            w.last_restore_reason = None
+
+            def ok_restore(engine, ev, cap):
+                res_ev = w._next_ev(('tw-restore', engine.digest, ev))
+                wr = WorkerResult(
+                    engine=engine.digest, operation='develop_build', status='built',
+                    node_ms=42, build=None, evidence=res_ev,
+                    data=dict(build_mode='independent_cold', build_ms=42, environment_sha256=ENV_A,
+                              deployment=digest(canonical(('dep', res_ev))), wheels={'sglang': '7' * 64},
+                              artifact_reuse='verified_certified_reuse', restored_from_build=ev),
+                )
+                w.records[res_ev] = wr
+                return wr
+
+            w.restore_build = ok_restore
+            tw = launch_live.TimedWorker(w, op_dir, monotonic(), [FakeLease()], launch_live.cfg.UsageLedger())
+            res = tw.restore_build(eng, archived_ev, 5400000)
+            self.assertIsNotNone(res)
+            self.assertEqual(res.node_ms, 42)
+            self.assertTrue((op_dir / '00001-reserved.json').is_file())
+            self.assertTrue((op_dir / '00001-transport.json').is_file())
+            traj = launch_live.trajectory(
+                dict(
+                    development_reference=dict(engine='0' * 64),
+                    node_ms=42,
+                    jobs=[dict(operation='develop_build', engine=eng.digest, reserved_ms=42, node_ms=42)],
+                ),
+                op_dir,
+            )
+            self.assertEqual(traj['charged_node_ms'], 42)
+
+            # None result must forward last_restore_reason without emitting spurious operation records.
+            w.restore_build = lambda *_a, **_kw: None
+            w.last_restore_reason = 'prior_build_not_found'
+            self.assertIsNone(tw.restore_build(eng, archived_ev, 5400000))
+            self.assertEqual(tw.last_restore_reason, 'prior_build_not_found')
+            self.assertFalse((op_dir / '00002-reserved.json').exists())
+
 
 if __name__ == '__main__':
     unittest.main()

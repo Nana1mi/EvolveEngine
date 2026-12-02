@@ -817,6 +817,50 @@ class TimedWorker:
     def verify(self, result):
         return self.worker.verify(result)
 
+    @property
+    def last_restore_reason(self):
+        return getattr(self.worker, 'last_restore_reason', None)
+
+    def restore_build(self, engine, archived_evidence, cap):
+        model = [row for lease in self.leases for row in lease.rows]
+        settled = [row for row in model if row.get('usage') == 'settled']
+        result = self.worker.restore_build(engine, archived_evidence, cap)
+        if result is None:
+            return None
+        self.count += 1
+        base = f'{self.count:05d}'
+        recorded = dict(
+            operation='develop_build',
+            engine=engine.digest,
+            cap_ms=result.node_ms,
+            elapsed_ms=round((monotonic() - self.started) * 1000),
+            model_requests=len(model),
+            settled_input=sum(row['input_tokens'] for row in settled),
+            settled_output=sum(row['output_including_reasoning'] for row in settled),
+            uncertain_model_requests=len(model) - len(settled),
+            model_lease_wall_ms=sum(row.get('wall_ms', 0) for row in model),
+            api_cost_reservation_ledger=self.api_cost.snapshot(),
+            restored_from_build=archived_evidence,
+        )
+        write(self.directory / f'{base}-reserved.json', recorded)
+        if self.trace_recorder is not None:
+            self.trace_recorder.record_worker_event(
+                segment=self.active_segment(), phase='reserved', order=self.count,
+                operation='develop_build', engine=engine.digest,
+            )
+        write(self.directory / f'{base}-transport.json', dict(
+            result_sha256=digest(canonical(asdict(result))),
+            evidence=result.evidence,
+            elapsed_ms=round((monotonic() - self.started) * 1000),
+        ))
+        if self.trace_recorder is not None:
+            self.trace_recorder.record_worker_event(
+                segment=self.active_segment(), phase='settled', order=self.count,
+                operation='develop_build', engine=engine.digest, status=result.status,
+                evidence=result.evidence, build=result.build, node_ms=result.node_ms,
+            )
+        return result
+
     def artifact_query(self, **args):
         return self.worker.artifact_query(**args)
 
