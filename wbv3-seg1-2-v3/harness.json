@@ -1,0 +1,30 @@
+{
+  "active_harness": "0c110e40390310a4a915dd56443fe3065e6ee530050a028388213330247699e5",
+  "diff": [],
+  "diff_left": null,
+  "diff_right": "0c110e40390310a4a915dd56443fe3065e6ee530050a028388213330247699e5",
+  "loaded_harness": null,
+  "versions": [
+    {
+      "evidence": {
+        "activated": true,
+        "attached_sessions": [
+          1,
+          2
+        ],
+        "invoked_tools": 0,
+        "prompt_loaded_turns": 0,
+        "submitted": false
+      },
+      "files": [],
+      "id": "0c110e40390310a4a915dd56443fe3065e6ee530050a028388213330247699e5",
+      "load": {
+        "extensions": [],
+        "memory": [],
+        "prompts": [],
+        "skills": [],
+        "workflows": []
+      }
+    }
+  ]
+}

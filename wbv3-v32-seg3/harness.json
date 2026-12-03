@@ -1,0 +1,733 @@
+{
+  "active_harness": "ae81b8fe4c9f15eeff8b1d598bb3ae8ca9462744a18fe6b93e36f5d1c6d46bc5",
+  "diff": [
+    {
+      "added_lines": 257,
+      "diff": "--- a/memory/NOTES.md\n+++ b/memory/NOTES.md\n@@ -315,3 +315,260 @@\n corrected dead levers (m>=2 weight stream, elementwise), (c) a quality-valid,\n delivery-eligible batched-GEMV engine that is at parity, and (d) three probe\n methodology traps with their fixes.\n+\n+---\n+\n+# SEGMENT 6 (v3.2) — two negatives, one config stack, and a dead-code discovery\n+\n+State at entry: confirmed best `a034045c` (weighted 1.16637), workspace base\n+`34a82594`. Active Harness `b1a7c3dd6a4b` (H12 lineage).\n+\n+## 1. `34a82594` is NOT a batched-GEMV engine — it is dead code\n+Before building anything I diffed the tree against the confirmed best:\n+\n+    engine_diff 34a82594 a034045c -> changed_files: [hopper_bf16_gemv_batched.py]\n+\n+and `grep -rn gemv_batched python/` hits **only inside that file**. There is no\n+`python/sglang/kernels/jit/csrc/gemm/hopper_bf16_gemv_batched.cuh` in the tree, no\n+branch in `srt/layers/quantization/unquant.py`, and nothing imports the module.\n+So the candidate whose \"wash\" closed lever 4 never executed its kernel: the\n+engine behaves exactly like `a034045c`, and W3 1.0103 vs 1.0109/0.9951, W5 1.0005\n+vs 0.9941 are measurement noise, not kernel effects. The *conclusion* about the\n+m>=2 weight stream still stands, but on the engine-aggregate evidence (212 GB/s\n+at m=8) rather than on that A/B. New skill: skills/\n+gb10-proving-a-dispatch-engages.md — grep the dispatch site, ls the `.cuh`, trace\n+the predicate, and if a measure is already paid for, poison the new path and\n+check that `develop_quality` FAILS.\n+\n+## 2. kUnroll=2 for the m=1 GEMV: measured NEUTRAL (dead lever 7)\n+`_config()` returns `(1, 1, 8)` on SM12x because kUnroll>1 needs `K % 512 == 0`\n+(the kernel's static_assert) and SM120 had shapes that did not qualify. This\n+model's only K values are 2048 and 6656 — both fine — so I lifted it to\n+`(1, 2, 8)` for `K % 512 == 0` and screened it (engine `ed333caa`, then reverted):\n+\n+| | W1 ratio | W1 tpot | chunk_p95 |\n+|---|---|---|---|\n+| a034045c (confirm) | 1.1928 | 16.404 ms | 17.42 |\n+| + kUnroll=2 (screen) | 1.1926 | 16.392 ms | 17.13 |\n+\n+Dead neutral. nvcc already pipelines the single-load loop, and the per-shape\n+probe's own per-call `synchronize()` (~5 us) is 8% of a 63 us qkv call, so the\n+\"narrow shapes are 20% slow\" premise was partly a probe artifact. The m=1 weight\n+stream is closed.\n+\n+## 3. Why no prefill lever is worth a build (checked, not assumed)\n+- prefill GEMMs: 47-56 PFLOP of FLOPs in ~500 ms = ~112 TFLOPS against a ~125\n+  TFLOPS bf16 peak => cuBLAS at ~90% of hardware peak. Nothing there.\n+- `silu_and_mul` (654 MB/layer set, 2.8 ms/layer = 78 ms of the 988 ms W2 TTFT)\n+  is the only sizeable waste, and removing it REQUIRES a GEMM with a gated-silu\n+  epilogue: with one [BM, 2*BN] accumulator pair per CTA the fp32 accumulators\n+  alone are 128 KB at BM=BN=128, i.e. tmem territory that Triton cannot express\n+  here, and chunking the GEMM over tokens to let L2 absorb the intermediate\n+  re-reads the 54.5 MB gate_up weight per chunk (8 chunks = +436 MB = +1.8 ms\n+  against the 2.8 ms saved). Diverting `mm(gate)` + `mm(up)` through Inductor\n+  templates would need cuBLAS parity from Triton, which is not bettable and\n+  cannot be swept: the diagnostic window is ~5 s and one Triton JIT compile is\n+  1-3 s.\n+- the two `fused_add_rmsnorm` calls can lose one read+write pass by folding the\n+  residual into the GEMM through `addmm` (the `addend=` path already exists in\n+  `_bf16_gemm_dispatch_impl`), but that is 16 ms of 988 = 1.6% of W2 for a\n+  numerics-rounding change. Not worth the risk.\n+\n+## 4. What I did spend GPU on: a two-item config stack (disjoint scenes)\n+Engine `639af10f` = a034045c + `ee_runtime.json`\n+`{\"bf16-gemm-backend\":\"gemv\",\"chunked-prefill-size\":32768,\"page-size\":64}`.\n+- `chunked-prefill-size 16384 -> 32768` targets **W4_cold only**: waves 2/3 show\n+  one cold lane at ~1.0 s TTFT and the other at ~2.0 s, i.e. two 12K cold\n+  prefills serialised because 2 x 12288 > 16384. Merged they become one 24576-row\n+  forward; FLOPs are unchanged (extend attention is per-request cu_seqlens, so no\n+  24K triangle) and the saving is one 3.42 GB weight sweep plus GEMM efficiency.\n+- `page-size 64` targets the decode scenes (prior: screen +1% decode / -1.4% W2).\n+Quality valid on all 6 groups first try (config only, numerics identical);\n+resolve argv confirmed `--chunked-prefill-size 32768 --page-size 64`.\n+\n+## 5. Pair-1 measure of that stack: weighted 1.17446 (+0.69%), and one hypothesis died\n+Engine `639af10f`, pair 1, provisional:\n+\n+| scene | a034045c (2-pair) | 639af10f (pair 1) | read |\n+|---|---|---|---|\n+| W1 | 1.1928 | 1.1968 | tpot 16.405 -> 16.335 |\n+| W2 | 1.5523 | 1.5747 | TTFT 984.8 -> 982.8 (flat) |\n+| W3 | 1.0030 | **1.0187** | tpot 23.86 -> 23.68 (-0.8%) |\n+| W4_cold | 1.5457 | 1.5589 | cold TTFT 1515.9 (flat) |\n+| W4_hot | 1.0368 | 1.0196 | noise (a034045c's own two measures: 25.56/24.60) |\n+| W5 | 0.9941 | **1.0030** | tpot 34.87 -> 34.54 (-0.9%) |\n+| weighted | 1.16637 | **1.17446** | |\n+\n+Guardrails: chunk_p95 0.9867, g64k_decode 1.1268, **g64k_ttft 1.3898** (was\n+1.2909), **w4_cold_e2e 1.0544** (was 1.0420), unfinished 0, below_floor [],\n+uncertain []. The g64k_ttft jump is the proof that `chunked-prefill-size 32768`\n+took effect (4 chunks -> 2 for the 64K case).\n+\n+**Hypothesis (8) is dead.** `chunked-prefill-size 32768` does NOT merge the two\n+12K cold prefills in W4_cold: waves 2/3 cold TTFTs are 1997/1026 and 1999/1032 ms\n+against 2002/1024 and 1993/1016 before. The scheduler does not batch two pending\n+cold prefills into one forward just because the token budget allows it. The chunk\n+change survives only as a free improvement to the unscored 64K guardrail.\n+\n+**`page-size 64` is the real item**: +1% on the decode scenes (W3/W5 tpot both\n+-0.8..-0.9%), and the segment-2 screen's \"-1.4% W2\" did not reproduce.\n+Side effect: radix matching is now 64-token granular, so a 11770-token hot prefix\n+caches 11712 (`cached_tokens_mean 11712`).\n+\n+## 6. Budget arithmetic that closed the prefill side without a build\n+- prefill GEMMs are ~112 TFLOPS against a ~125 TFLOPS bf16 peak (cuBLAS at 90%).\n+- `silu_and_mul` (2.8 ms/layer, 78 ms of the 988 ms W2 TTFT) can only be removed\n+  by a GEMM with a gated-silu epilogue: two fp32 accumulator tiles at BM=BN=128\n+  are 128 KB per CTA (tmem territory), and the token-chunked alternative re-reads\n+  the 54.5 MB gate_up weight per chunk (+1.8 ms to save 2.8 ms at 8 chunks, and\n+  the intermediate still does not fit 24 MiB of L2 below that).\n+- the two `fused_add_rmsnorm` calls could lose one read+write pass through the\n+  existing `addend=` (cuBLAS beta) path, but that is 16 ms of 988 = 1.6% of W2 for\n+  a rounding-point change. Not worth it.\n+\n+## 7. CONFIRMED: `639af10f` is the new best, weighted 1.17101 (+0.40%)\n+`confirm_performance` job 3-2: `status eligible`, `eligible_for_delivery true`,\n+`pairs 2`, `verified_replays 1`, `below_floor []`, `uncertain_scenes []`,\n+`cold_build_verified true`. It ran a full **independent cold build**\n+(`ed789be9846c`, `build_certification.kind = independent_cold`, ~70 min total), so\n+the certified-overlay shortcut was NOT used even though the diff was config-only\n+— budget ~70 min for a config confirm, not 30.\n+\n+| scene | a034045c (2-pair) | 639af10f (2-pair) | 639af10f pair 1 |\n+|---|---|---|---|\n+| W1 | 1.1928 | 1.1965 | 1.1968 |\n+| W2 | 1.5523 | 1.5607 | 1.5747 |\n+| W3 | 1.0030 | **1.0094** | 1.0187 |\n+| W4_cold | 1.5457 | 1.5458 | 1.5589 |\n+| W4_hot | 1.0368 | 1.0388 | 1.0196 |\n+| W5 | 0.9941 | **0.9990** | 1.0030 |\n+| weighted | 1.16637 | **1.17101** | 1.17446 |\n+\n+Guardrails: chunk_p95 0.9936, g64k_ttft 1.3850, g64k_decode 1.1270,\n+w4_cold_e2e 1.0458, unfinished 0.\n+\n+Two calibration numbers worth carrying forward:\n+- **pair-1 measure over-reads a small candidate by ~0.3-0.9%** (1.17446 -> 1.17101).\n+  Same direction as segment 2 (measure 1.1603 -> confirm 1.1520, -0.7%).\n+- **the same engine's cold build reads 0.3% slower than its incremental build**\n+  (`cold_over_incremental = 0.99706`). So a cold-build confirm carries a small\n+  systematic penalty; do not chase sub-0.3% differences.\n+\n+## 8. Where the account now stands\n+Confirmed 1.17101. Decode scenes (W1/W3/W4_hot/W5 = 70% of the weight) sit at\n+208-220 GB/s of a measured 239 GB/s device read ceiling, i.e. 87-92% of one shared\n+budget (skills/gb10-whats-left.md). Prefill scenes are at cuBLAS's 90%-of-peak\n+GEMMs + ceiling elementwise + DRAM-bound attention. Every lever left is under 1%\n+and several are now measured dead: m=1 GEMV tuning (kUnroll), the m>=2 streaming\n+GEMV (never actually run), prefill-attention retiling, elementwise, speculative\n+decoding, KV dedup / read-once, W4_cold prefill merging. The one sizeable item\n+that is still open on paper is a GEMM with a fused gated-silu epilogue for prefill\n+(+4-8% of W2 and W4_cold if it landed at cuBLAS parity, +1-2% weighted), and it\n+needs a Blackwell GEMM at >= 90% of cuBLAS — not reachable from Triton here and\n+not sweepable inside the diagnostic window.\n+\n+---\n+\n+# SEGMENT 7 (run `wbv3-v32-seg2`) — a config-only win: decode kv-splits 8 -> 16\n+\n+State at entry: confirmed best `639af10f` (weighted 1.17101), workspace base\n+byte-identical to it (verified: `candidate_submit paths:[]` -> `identical_to_parent`).\n+Protocol unchanged (v3.2, uniform 0.975 floors, `certified-overlay-final-sampling-v1`).\n+The external update notice added `job_wait` (event-driven background wait),\n+`changed_files_vs_parent` on `candidate_submit`, and cross-worker certified-build\n+restoration — the last one matters: a pure `ee_runtime.json` child of a certified\n+`independent_cold` ancestor now confirms **without any cold rebuild**.\n+\n+## 1. CONFIRMED: `1439e101` (+0.119%), the new best\n+`1439e1012aeda5026a2729279cb1334c71f4b57d93779b51fa7fec51b58814e1`\n+= `639af10f` + `\"triton-attention-num-kv-splits\": 16`.\n+`confirm_performance` (job 1-3): `status eligible`, `eligible_for_delivery true`,\n+`pairs 2`, `verified_replays 1`, `below_floor []`, `uncertain_scenes []`,\n+`build_certification.kind = certified_runtime_reuse` (reason\n+`verified_pure_runtime_over_certified_parent`, cold ancestor build `73a85e84`),\n+**weighted 1.172407**.\n+\n+| scene | 639af10f (2 pairs) | 1439e101 (2 pairs) | vs parent |\n+|---|---|---|---|\n+| W1 | 1.1965 | 1.2004 | 1.0033 |\n+| W2 | 1.5607 | 1.5613 | 1.0004 |\n+| W3 | 1.0094 | 1.0104 | 1.0011 |\n+| W4_cold | 1.5458 | 1.5626 | 1.0109 |\n+| W4_hot | 1.0388 | 1.0371 | 0.9984 |\n+| W5 | 0.9990 | 0.9948 | 0.9958 |\n+| weighted | 1.17101 | **1.17241** | **+0.119%** |\n+\n+Guardrails: chunk_p95 0.9928, g64k_ttft 1.3872, **g64k_decode 1.3055**\n+(was 1.1270; pair interval [1.2956, 1.3155]), w4_cold_e2e 1.0478, unfinished 0.\n+Pair-1 measure had read +0.604%; the confirm says +0.119%. **Measure over-reads\n+a config candidate by ~0.5% — again. Only the 2-pair confirm can price a\n+sub-1% change; treat a measure as a go/no-go screen, not as a result.**\n+\n+## 2. Why it works (and what it kills)\n+Graph-captured decode passes `cuda_graph_num_kv_splits`, which is\n+`torch.full((max_num_tokens,), max_kv_splits)` — so **every request decodes with\n+exactly `--triton-attention-num-kv-splits` splits**, and #CTAs =\n+`2 x bs_pad x splits` (2 = `head_tiles`, from `2 kv heads x cdiv(4, 16)`).\n+The host heuristic (`get_num_kv_splits_triton`) only runs in eager decode.\n+\n+At 8 splits the bs=1 scenes were running **16 CTAs**: G64K tpot 25.0 -> 21.7 ms\n+(-13%), W2 tpot 18.19 -> 17.58 ms (-3.3%). But W3 (+0.11%) and W5 (-0.42%)\n+barely moved at 256/768 CTAs, and 128 CTAs (W3 at 8 splits) already saturate\n+DRAM. **So the residual KV read (0.90 ms/lane vs a 0.72 floor) is a device-rate\n+limit for the paged gather, not an occupancy deficit** — close \"more splits /\n+more CTAs / work-stealing decode kernel\" for W3/W5. That was the only ≥1% idea\n+left on the map, so the account is now genuinely at its ceiling: everything\n+remaining is <0.5% and inside the confirm's resolution.\n+\n+Other segment-7 findings:\n+- **The `ee_runtime.json` whitelist is wider than the documented key list** —\n+  `triton-attention-num-kv-splits` is not in the protocol text but resolves into\n+  argv. `develop_build` on a config-only candidate is **2-3 s** and prints\n+  `data.runtime.argv`, so \"does this knob exist / is the value legal\" is a\n+  2-second question with a definitive answer. Never guess.\n+- **All non-Triton attention backends are closed on GB10**: lean decode is\n+  `_is_hip`-gated; `trtllm_mha` sets `is_xqa_impl = is_sm90 or is_sm120` and\n+  `is_sm120()` is exactly `(12,0)` (`utils/device.py`), so GB10 `(12,1)` gets\n+  neither XQA nor fmha_v2 (and the trtllm-gen path needs FP8/NVFP4 KV);\n+  `hpc_ops` ships sm90a and needs head_dim 128 (this model is 256); `wave` needs\n+  AMD `wave_lang` + page_size 1; fa3/fa4 need SM90/SM100-110 (`is_sm100_or_sm110`\n+  deliberately excludes 12x); flashinfer is a known quality violation.\n+- The grouped decode kernel's `BLOCK_H = 16` against a 4-head GQA group is\n+  **free**: K/V tiles are shared by the whole head tile, `tl.dot` needs M >= 16,\n+  and the kernel runs at ~3 TFLOPS of a ~60 TFLOPS MMA peak (5% utilization).\n+  Do not \"fix\" it.\n+- Quality on every config candidate: all six case groups `pass`, `numeric_32`\n+  pass, ~6.3 min per run (node_ms 380635).\n+\n+## 3. Files\n+- Harness: new skills/gb10-runtime-config-knobs.md (knob table, the CUDA-graph\n+  invariant, the backend audit, the config experiment recipe); segment-7\n+  additions in skills/gb10-whats-left.md; START_HERE updated.\n+- Engine: `ee_runtime.json` only (4 keys). No source, no build_args, no wheels.\n+\n+## 4. Hypothesis ledger for this segment\n+| # | hypothesis | outcome |\n+|---|---|---|\n+| H1 | 8 decode KV splits under-occupies the device, so 16 is worth >=1% on the decode scenes | **partly confirmed**: +0.604% on pair 1, **+0.119% on the 2-pair confirm**. Real where the grid was tiny (bs=1: G64K tpot -13%, W2 tpot -3.3%), ~0 where it was not (W3 +0.11%, W5 -0.42%) |\n+| H2 | the residual KV read (0.90 vs 0.72 ms/lane) is an occupancy/parallelism deficit | **killed**: doubling CTAs at W3 (128 -> 256) bought 0.11% and 768 CTAs at W5 bought nothing. It is a device-rate limit for the paged gather |\n+| H3 | `page-size` 128 extends the confirmed page-64 win | **killed**: `7317c852` (page 128 + splits 16, quality valid) measured **1.17850** against the splits-16-only **1.17808** = **+0.03%, nothing** (per scene W3 +0.8%, W5 -1.0%, both inside the +-1% measure spread). page-size is closed above 64 |\n+| H4 | `ee_runtime.json` takes only the documented key list | **killed**: `triton-attention-num-kv-splits` resolves into argv |\n+| H5 | a faster attention backend can be bought off the shelf | **killed by code audit** (lean=HIP, trtllm_mha needs exactly sm120/sm90, hpc_ops sm90a+head_dim128, wave=AMD, fa3/fa4 SM90/100-110) |\n+| H6 | the grouped decode kernel's BLOCK_H=16 against a 4-head group wastes resources | **killed by arithmetic**: K/V tiles are shared across the whole head tile, `tl.dot` needs M>=16, and the kernel sits at 5% of MMA peak |\n+\n+## 5. Where the account stands after this segment\n+Confirmed best **1.17241** (`1439e101`). Every scene's decode now runs at\n+208-220 GB/s of a 239 GB/s device ceiling with the weight stream and the paged\n+KV gather both measured against it, and the two structural ideas that could have\n+beaten it are now closed by measurement, not argument:\n+\n+- more decode parallelism (splits 8 -> 16 -> 256/768 CTAs): +0.11% at W3.\n+- read-once / kv-offset-tiled shared-prefix decode (`5ea86244`, quality valid;\n+  plus the earlier Hydragen-style probe at 0.78-0.90x): no gain.\n+\n+So the remaining 10-12% of the single DRAM budget is not reachable by\n+configuration or by re-ordering work; it would need a kernel that moves fewer\n+bytes, and every byte class (weights, KV, elementwise) is already at or above\n+90% of the rate the device gives any of them. Future sessions should treat this\n+as a finished account: re-verify with `facts`, keep the confirmed best, and only\n+spend GPU on something that changes bytes.\n",
+      "path": "memory/NOTES.md",
+      "removed_lines": 0,
+      "status": "modified",
+      "truncated": false
+    },
+    {
+      "added_lines": 58,
+      "diff": "--- a/prompts/START_HERE.md\n+++ b/prompts/START_HERE.md\n@@ -14,27 +14,65 @@\n are now cheap to confirm (~1 measure + 1 pair + replay).\n \n ## Current best\n-- Confirmed eligible (weighted **1.1664**):\n+- Confirmed eligible (weighted **1.17241**, 2 pairs + replay, **certified runtime\n+  reuse** — no cold rebuild, so a config-only confirm is ~40 min):\n+  `1439e1012aeda5026a2729279cb1334c71f4b57d93779b51fa7fec51b58814e1`\n+  = `639af10f` + one `ee_runtime.json` line `\"triton-attention-num-kv-splits\": 16`.\n+  `ee_runtime.json` = `{\"bf16-gemm-backend\": \"gemv\", \"chunked-prefill-size\": 32768,\n+  \"page-size\": 64, \"triton-attention-num-kv-splits\": 16}`.\n+  Scene ratios: W1 1.2004 | W2 1.5613 | W3 1.0104 | W4_cold 1.5626 |\n+  W4_hot 1.0371 | W5 0.9948. Guardrails: chunk_p95 0.9928, g64k_ttft 1.3872,\n+  **g64k_decode 1.3055** (was 1.1270), w4_cold_e2e 1.0478, unfinished 0,\n+  below_floor [], uncertain []. Gain vs `639af10f` **+0.119%** (pair-1 measure had\n+  read +0.604%; the confirm is the truth). The real value is guardrail headroom:\n+  the 64K single-request decode moved tpot 25.0 -> 21.7 ms.\n+- Previous confirmed best (weighted **1.17101**, 2 pairs + replay, independent cold build\n+  `ed789be9846c`):\n+  `639af10f137efaa0d1a702ff51bc4b532272241916e903840a4ff5104057c0a7`\n+  = `a034045c` + one `ee_runtime.json` line (`page-size`) and one value bumped\n+  (`chunked-prefill-size` 16384 -> 32768). Pure config, so quality passes on the\n+  first try and numerics are untouched. `ee_runtime.json` =\n+  `{\"bf16-gemm-backend\": \"gemv\", \"chunked-prefill-size\": 32768, \"page-size\": 64}`.\n+  Scene ratios: W1 1.1965 | W2 1.5607 | W3 **1.0094** | W4_cold 1.5458 |\n+  W4_hot 1.0388 | W5 **0.9990**. Guardrails: chunk_p95 0.9936, g64k_ttft\n+  **1.3850**, g64k_decode 1.1270, w4_cold_e2e 1.0458, unfinished 0.\n+  The gain is +0.40% over `a034045c` and it is spread over the decode scenes\n+  (`page-size 64`), plus a free +7% on the unscored 64K TTFT guardrail from the\n+  32768 chunk (65536 tokens in 2 chunks instead of 4).\n+- Previous confirmed best (weighted **1.1664**, cold build `b7c745c95084`):\n   `a034045c8441f8fb6c175e279ec7712e613d44d47901cf6c55696f5ba2b10b84`\n-  (cold build `b7c745c95084`). = `fa89aab8` + 3 lines in\n-  `python/sglang/kernels/ops/gemm/hopper_bf16_gemv.py`.\n-  `ee_runtime.json` = `{\"bf16-gemm-backend\": \"gemv\", \"chunked-prefill-size\": 16384}`.\n+  = `fa89aab8` + 3 lines in `python/sglang/kernels/ops/gemm/hopper_bf16_gemv.py`\n+  (`use_hopper_bf16_gemv`'s sm12x mid-N band gated on `_is_gb10()`).\n   Scene ratios: W1 **1.1928** | W2 1.5523 | W3 1.0030 | W4_cold 1.5457 |\n   W4_hot 1.0368 | W5 0.9941. Guardrails: chunk_p95 0.9952, g64k_ttft 1.2909,\n   g64k_decode 1.1213, w4_cold_e2e 1.0420, unfinished 0, below_floor [], uncertain [].\n   Its whole ancestry is confirmed-eligible too (`fa89aab8` 1.1520, `045ffa61`\n   1.1130, `a54c4f08` 1.1094, `9c322f93` 1.0075, `a7d6e01d` 1.0042).\n-- Segment 5 also produced `34a82594` (= a034045c + the batched m>=2 GEMV,\n-  quality valid, cold build `a95b40824976`, replay verified, **eligible**) at\n-  weighted **1.16534** — a measured **wash** (-0.09%). Its W5 is the one nicer\n-  number (1.0005 vs 0.9941). It is a sibling of a034045c, not a parent: the\n-  confirmed best is still a034045c.\n-\n-## Read skills/gb10-batched-weight-stream-gemm.md for how that wash was\n-established: single measures read 1.17581/1.16922 and a screen read W3 1.0330,\n-and the 2-pair confirm read zero. **Sub-1% claims need the confirm.**\n+- **`34a82594` is NOT a batched-GEMV engine — it is dead code.** Its tree holds\n+  only an orphaned `hopper_bf16_gemv_batched.py`: no `.cuh`, no dispatch branch,\n+  no importer. It is behaviourally identical to `a034045c`, so the segment-5\n+  \"wash\" attached to it (1.16534) is measurement noise, not evidence. Read\n+  skills/gb10-proving-a-dispatch-engages.md before trusting any kernel A/B.\n \n ## What produced those numbers (all measured, all one-liners)\n+0a. `triton-attention-num-kv-splits` 8 -> 16 — segment 7, +0.119% confirmed\n+   (+0.60% on pair 1). Graph-captured decode uses `max_kv_splits` verbatim for\n+   every request (`cuda_graph_num_kv_splits = full(max_kv_splits)`), so this is a\n+   GLOBAL decode CTA multiplier: #CTAs = 2 x bs_pad x splits. It pays only where\n+   the grid was tiny (bs=1: G64K tpot -13%, W2 tpot -3.3%); W3 (+0.11%) and W5\n+   (-0.42%) were already saturated at 128 CTAs. That closes \"more parallelism\"\n+   as a route to the residual 0.90-vs-0.72 ms/lane KV gap. The knob is NOT in the\n+   documented key list but the resolver accepts it — always prove a knob landed\n+   by reading `data.runtime.argv` from `develop_build` (2-3 s, config-only).\n+   Playbook + measured knob table: skills/gb10-runtime-config-knobs.md.\n+0b. `page-size` 64 -> 128 (stacked on splits 16) — engine `7317c852`, quality valid,\n+   measured **1.17850 vs the splits-16-only 1.17808 = +0.03%, nothing** (W3 +0.8%\n+   and W5 -1.0%, both inside the ±1% single-measure spread). page-size is closed\n+   above 64; do not spend another candidate on it.\n+0. `page-size 64` (+ `chunked-prefill-size` 32768) — segment 6, +0.40% confirmed.\n+   Page granularity 64 amortises the decode KV page index over 64 tokens; the\n+   chunk bump is only worth its unscored 64K guardrail (65536 -> 2 chunks).\n+   The segment-2 screen's \"-1.4% W2\" did NOT reproduce (W2 TTFT is flat).\n 1. `chunked-prefill-size 16384` — the resolved default was 8192 (GPU-memory\n    bucket), so a 16K prompt paid two prefill forwards. W2 TTFT 1128 -> 988 ms.\n 2. `045ffa61`: prefill extend-attention BLOCK_M 64 -> 32 for the 21 SWA layers\n@@ -97,10 +135,15 @@\n - Audit device-conditional tuning constants first (`is_sm(`, `_is_sm12x`,\n   `is_sm100`, `_is_hip`, `gpu_mem <`): all three wins came from a resolved\n   default or a stale SM120/SM90 measurement, not from a new kernel.\n+- **Every non-Triton attention backend is closed on GB10** (audited in segment 7):\n+  lean decode is `_is_hip`-gated, `trtllm_mha` needs `is_sm90 or is_sm120` and\n+  `is_sm120()` is exactly `(12,0)` so `(12,1)` GB10 gets no XQA/fmha_v2,\n+  `hpc_ops` is sm90a + head_dim 128, `wave` needs AMD `wave_lang` + page_size 1,\n+  fa3/fa4 need SM90/SM100-110. Do not spend a round trip re-testing them.\n - Read the resolved argv from a `develop_build` receipt before inventing kernel\n   work. Current: `--attention-backend triton --max-running-requests 24\n-  --max-total-tokens 524288 --mem-fraction-static 0.75 --page-size 1\n-  --triton-attention-num-kv-splits 8`.\n+  --max-total-tokens 524288 --mem-fraction-static 0.75 --page-size 64\n+  --triton-attention-num-kv-splits 16 --chunked-prefill-size 32768`.\n - Never compromise the BF16 weight contract, bf16 KV, sampling/stop semantics or\n   request isolation. Trajectory mismatch vs E0 is diagnostic only; the quality\n   gate (`decode_tv`, `numeric_32`, long-context logprob) is what rejects changes.\n",
+      "path": "prompts/START_HERE.md",
+      "removed_lines": 15,
+      "status": "modified",
+      "truncated": false
+    },
+    {
+      "added_lines": 37,
+      "diff": "--- a/skills/gb10-prefill-chunking.md\n+++ b/skills/gb10-prefill-chunking.md\n@@ -92,11 +92,46 @@\n   W2 1.5609 / W3 1.0114 / W5 1.0097 vs the chunk-only screen 1.0607 / 1.5828 /\n   1.0028 / 0.9964 — i.e. ~+1% on the decode scenes but **-1.4% on W2**, which is\n   a 15% weight. Net ≈ +0.3% weighted, inside noise, so it was NOT adopted (and a\n-  fully decoded-token cap of 1024 makes its W4 block unusable). Re-test only with\n-  a measure if decode scenes ever need a cheap +1%.\n+  fully decoded-token cap of 1024 makes its W4 block unusable). **ADOPTED in\n+  segment 6 after a measure** — see below; the W2 half of that screen was noise.\n - `chunked-prefill-size: -1` (no chunking): not tested — the 64K prompt would run\n   one 64K forward (1.7 GB of activations, and the full-layer KV working set is\n   134 MB), so the 16384 point is the safe end of the curve.\n - The isolated-attention config sweep at q=16384 (BM 16/32/64, BN 32/64,\n   num_warps 4/8/16, num_stages 1/2) found no bit-exact win; see the block-size\n   table in skills/gb10-prefill-attention.md.\n+\n+## Segment 6: chunked-prefill-size 32768 + page-size 64 = engine 639af10f\n+**CONFIRMED ELIGIBLE, weighted 1.17101** (2 pairs, independent cold build\n+`ed789be9846c`, replay verified, below_floor [], uncertain []): +0.40% over\n+`a034045c`'s 1.16637. Both knobs are pure `ee_runtime.json`, so `develop_build`\n+is a 3 s `component_python` and quality passes on the first try.\n+\n+| scene | a034045c (2-pair) | 639af10f (2-pair) | 639af10f (pair 1 only) |\n+|---|---|---|---|\n+| W1 | 1.1928 | 1.1965 | 1.1968 |\n+| W2 | 1.5523 | 1.5607 | 1.5747 |\n+| W3 | 1.0030 | **1.0094** | 1.0187 |\n+| W4_cold | 1.5457 | 1.5458 | 1.5589 |\n+| W4_hot | 1.0368 | 1.0388 | 1.0196 |\n+| W5 | 0.9941 | **0.9990** | 1.0030 |\n+| weighted | 1.16637 | **1.17101** | 1.17446 |\n+\n+Guardrails (2-pair): `g64k_ttft` 1.2909 -> **1.3850** (65536 tokens in 2 chunks\n+instead of 4 — this is the proof the chunk knob took effect), `g64k_decode`\n+1.1270, `w4_cold_e2e` 1.0458, chunk_p95 0.9936, unfinished 0.\n+\n+Three lessons:\n+- **A bigger chunk does nothing for the scored prefill scenes.** W2's prompt is\n+  one 16384 chunk either way and W4_cold's two 12K cold prefills are still run as\n+  two separate forwards (cold TTFTs 1997/1026 and 1999/1032 ms, previously\n+  2002/1024 and 1993/1016 — the scheduler does not merge them even when 2 x 12288\n+  <= 32768). The only real effect is on the unscored 64K guardrail.\n+- **`page-size 64` is a small real decode win and costs W2 nothing.** The\n+  segment-2 screen's \"-1.4% W2\" did not reproduce (W2 TTFT 982.8 vs 984.8/998.3).\n+  Side effect: radix matching becomes 64-token granular, so a 11770-token hot\n+  prefix caches 11712 (`cached_tokens_mean 11712`).\n+- **Pair 1 over-reads by ~0.3-0.9% on a +0.4-0.7% candidate** (1.17446 -> 1.17101\n+  over 2 pairs), and the same engine's cold build reads 0.3% slower than its\n+  incremental build (`cold_over_incremental 0.99706`). Anything under ~1% still\n+  needs the 2-pair confirm to be claimable.\n",
+      "path": "skills/gb10-prefill-chunking.md",
+      "removed_lines": 2,
+      "status": "modified",
+      "truncated": false
+    },
+    {
+      "added_lines": 58,
+      "diff": "--- a/skills/gb10-proving-a-dispatch-engages.md\n+++ b/skills/gb10-proving-a-dispatch-engages.md\n@@ -0,0 +1,58 @@\n+---\n+name: gb10-proving-a-dispatch-engages\n+description: >\n+  Cheapest-first checklist for proving that a kernel or dispatch change is\n+  ACTUALLY EXECUTING in the built Engine before you spend a measure or a confirm\n+  on it. Written after segment 6 found that engine 34a82594 (\"a034045c + the\n+  batched m>=2 weight-stream GEMV\", quality-valid, cold-built, replay-verified,\n+  measured \"a wash\") contained only an orphaned Python shim: no `.cuh`, no\n+  dispatch site, no importer. Its engine-level A/B measured dead code, so the\n+  numbers attached to it are noise, not evidence.\n+---\n+\n+# Did my code actually run?\n+\n+An engine digest is a tree hash. A build receipt proves the tree compiled. A\n+quality receipt proves the *deployment* is numerically fine. **None of the three\n+proves that your new path was reached at runtime.** A dead branch passes quality\n+trivially and produces a measurement indistinguishable from the incumbent — the\n+exact signature that reads as \"a measured wash\".\n+\n+## The 60-second check, in order (all free)\n+1. **`grep` the dispatch site, not the file.** Find the function that decides\n+   which kernel runs (`_bf16_gemm_dispatch_impl` in\n+   `srt/layers/quantization/unquant.py` for bf16 linears) and grep for your new\n+   symbol there. In segment 6 `grep -rn gemv_batched python/` returned hits only\n+   inside `hopper_bf16_gemv_batched.py` itself: nothing imported it.\n+2. **`ls` the native source.** A JIT kernel whose `cuda_files=[\"gemm/foo.cuh\"]`\n+   entry does not exist in `python/sglang/kernels/jit/csrc/gemm/` cannot run (the\n+   load would throw), so the only way such a candidate can be \"quality valid\" is\n+   that the branch is never taken.\n+3. **Trace the predicate to a True on this device.** `use_*(m, n, k)` chains that\n+   end in `_is_gb10()`, `is_sm100_supported()` (major == 10, so **False on\n+   GB10**), or an `m == 1` / `2 <= m <= _LADDER[-1]` band. Write down the\n+   `(m, n, k)` the scene actually presents (decode batch m = 1, 2, 4, 8, 12, 16,\n+   24 after CUDA-graph padding) and check it against the band by hand.\n+4. **Check `develop_build`'s `build_mode`.** `component_python` vs\n+   `component_source_only` vs cold tells you which layer changed; a `.cuh` that\n+   is absent from the tree cannot be in any of them.\n+\n+## If a measure is already paid for, the decisive test is cheap\n+Make the new path **observably wrong on purpose** (write a constant instead of\n+the dot product, swap an index by one, return zeros) and run `develop_quality`\n+(~4.5 min, no timing). If the *numbers* still pass, the code never ran. This is\n+the only end-to-end proof and it is much cheaper than a measure. Then revert the\n+poison and rebuild.\n+\n+## Consequences already measured, do not re-derive\n+- Engine `34a82594` ≡ `a034045c` in behaviour. Its \"batched GEMV is a wash\"\n+  result is void; the *analytical* case against an m>=2 hand kernel still\n+  stands, but on different evidence: the engine-level decode budget\n+  (skills/gb10-whats-left.md) puts the m=8 weight stream at 212 GB/s, i.e. at or\n+  above the best m=1 GEMV kernel's own 207, so there is no per-shape room to\n+  recover with a streaming kernel at m>=2.\n+- A `.py`-only submission that changes `_config(...)` arguments DOES engage\n+  (`@cache_once` keys on `(n, k)`, and `load_jit` keys on `make_cpp_args`), so a\n+  tuning-constant experiment is trustworthy once the predicate is. That is why\n+  the kUnroll test in segment 6 was real evidence and the batched-GEMV test was\n+  not.\n",
+      "path": "skills/gb10-proving-a-dispatch-engages.md",
+      "removed_lines": 0,
+      "status": "added",
+      "truncated": false
+    },
+    {
+      "added_lines": 142,
+      "diff": "--- a/skills/gb10-runtime-config-knobs.md\n+++ b/skills/gb10-runtime-config-knobs.md\n@@ -0,0 +1,142 @@\n+---\n+name: gb10-runtime-config-knobs\n+description: >\n+  The ee_runtime.json playbook for this Engine on GB10: how to prove a knob\n+  actually reached the server (the resolved argv from develop_build, 2-3 s), the\n+  full measured knob table (every value tried, with its verdict and the scene it\n+  moved), the decode CUDA-graph invariant that makes --triton-attention-num-kv-splits\n+  a GLOBAL CTA multiplier, and the exact config-only experiment -> certified\n+  confirm recipe. Read this before spending a build on any runtime option or\n+  before assuming a knob is unsupported.\n+---\n+\n+# Runtime-config knobs (`ee_runtime.json`) — what is real, what is dead\n+\n+## 1. The whitelist is bigger than the documented one\n+\n+`ee_runtime.json` at the Engine source root takes a flat JSON object of\n+performance options. The protocol text lists ~30 keys, but the resolver accepts\n+more: **`triton-attention-num-kv-splits` is accepted** (verified in the resolved\n+argv, segment 7). So do not assume a missing-from-the-list key is unsupported.\n+\n+**The only trustworthy check is the resolved argv** printed by `develop_build`\n+(`data.runtime.argv`). A config-only candidate costs ~2-3 s to build\n+(`build_mode: component_source_only`), so \"does this knob exist / is that value\n+legal\" is a 2-second question with a definitive answer. Never spend a\n+quality/measure round trip on the assumption that a key landed.\n+\n+    candidate_submit {paths:[\"ee_runtime.json\"], parent:<digest>}\n+    develop_build   {engine}          # -> data.runtime.argv  (read it!)\n+    develop_quality {engine}          # ~6 min, must be `valid` before a measure\n+    develop_measure {engine}          # ~18 min, pair 1, gives vs_parent\n+    confirm_performance {engine}      # certified reuse for pure-config diffs\n+\n+Keys are hyphenated server-arg names without the leading `--`, values are the\n+arg values (ints/strings/bools). `page-size` interacts with exactly one\n+validation: `chunked_prefill_size % page_size == 0` (asserts in\n+`arg_groups/validation_hook.py`), so 32768 is safe for page sizes 1..32768.\n+\n+## 2. Decode CUDA graphs use `max_kv_splits` for EVERY request\n+\n+`python/sglang/srt/layers/attention/triton_backend.py` (~line 1322):\n+\n+    self.cuda_graph_num_kv_splits = torch.full((max_num_tokens,),\n+                                               self.max_kv_splits, ...)\n+\n+and the graph replay path passes that buffer. So **in graph-captured decode the\n+split count is the constant `--triton-attention-num-kv-splits`**, not the\n+per-request value from the host heuristic `get_num_kv_splits_triton`. The\n+heuristic (kernels/ops/attention/metadata.py) only decides the split count in\n+*eager* decode:\n+\n+    max_kv_splits_1 = min(cdiv(max_seq_len, min_seq_len), max_kv_splits)\n+    ext_device_core_count = C * max(log2(seq/64), 1)          # C = SM count\n+    token_grid = num_seq * num_group * cdiv(num_head, min(16, kv_group))\n+    max_kv_splits_2 = min(cdiv(ext_device_core_count, token_grid), max_kv_splits)\n+    splits = max(cdiv(seq, cdiv(max_seq_len, max_kv_splits_1)),\n+                 cdiv(seq, cdiv(max_seq_len, max_kv_splits_2)))\n+\n+Consequences for this model (8 q heads, 2 kv heads -> `kv_group = 4`,\n+`head_tiles = 2`, so `token_grid = 2 * num_seq`):\n+\n+- The knob is a **global multiplier on decode-attention CTAs**: #CTAs =\n+  `2 x bs_pad x splits` (bs padded up the CUDA-graph ladder).\n+- At `splits = 8` the low-`bs` scenes were badly under-occupied: W1 bs=1 -> 16\n+  CTAs, G64K bs=1 -> 16 CTAs, W2 bs=1 -> 16 CTAs on a ~48-68 SM part.\n+- A GQA group that is smaller than `_GROUPED_BLOCK_H = 16` does **not** waste\n+  memory traffic (the K/V tiles are shared by the whole head tile, `tl.dot`\n+  needs M>=16 so the masked rows are free, and the kernel runs at ~3 TFLOPS of a\n+  ~60 TFLOPS MMA peak = 5% compute utilization). Do not \"fix\" BLOCK_H.\n+\n+## 3. Measured knob table (all on this Engine, decode scenes)\n+\n+| knob | value | verdict | evidence |\n+|---|---|---|---|\n+| `triton-attention-num-kv-splits` | 8 -> **16** | **+0.60% measured** (segment 7) | see below |\n+| `page-size` | 1 -> **64** | **+0.40%** (segment 6, confirmed) | decode tpot -1%, W2 flat |\n+| `page-size` | 64 -> 128 | **neutral, closed** (segment 7) | `7317c852` 1.17850 vs splits-only 1.17808 = +0.03% |\n+| `chunked-prefill-size` | 8192 -> 16384 | **+3.7% weighted** (segment 2, confirmed) | W2 TTFT 1128 -> 988 ms |\n+| `chunked-prefill-size` | 16384 -> 32768 | +0.0% scored, +7% on the g64k_ttft guardrail | 65536 tokens in 2 chunks |\n+| `bf16-gemm-backend` | gemv (vs torch) | required; already the engine default here | with `a034045c` |\n+| `bf16-gemm-backend` | `cutedsl` | cannot engage: `is_sm100_supported()` is major-10 only | — |\n+| `cuda-graph-bs-decode` | +20 (W5 is 20 lanes, ladder pads to 24) | neutral (matched screens, W5 1.0037 both) | padded rows are cheap |\n+| `num-continuous-decode-steps` | 2 | no-op | — |\n+| `triton-attention-num-kv-splits` | 2 / 4 / 8 | within 3% | old provenance, superseded by 16 |\n+| `enable-mixed-chunk` | on | rejected on arithmetic (helps W4_hot, hurts W4_cold) | — |\n+| `attention-backend` | anything but triton | **impossible on GB10** (see §4) | — |\n+\n+### The splits-16 result in detail (engine `1439e101`, pair 1)\n+weighted **1.17808 vs parent 1.17101 = +0.604%**; `vs_parent` per scene\n+W1 1.0015 / W2 1.0059 / W3 1.0036 / W4_cold 1.0146 / W4_hot 1.0099 / W5 1.0022.\n+Guardrails improved too: `g64k_decode` 1.127 -> **1.296**, `w4_cold_e2e`\n+1.046 -> 1.076, `chunk_p95` 0.987, unfinished 0.\n+\n+Absolute movement shows *where* it comes from — low-lane-count decode:\n+\n+| scene | lanes | tpot before | tpot after | note |\n+|---|---|---|---|---|\n+| G64K | 1 | 25.00 ms | **21.72 ms** (-13%) | 16 -> 32 CTAs |\n+| W2 | 1 | 18.19 ms | 17.58 ms (-3.3%) | 16 -> 32 CTAs |\n+| W1 | 1 | 16.33 ms | 16.31 ms | KV is only ~0.2 ms here |\n+| W3 | 8 | 23.68 ms | 23.81 ms | 128 -> 256 CTAs, +0.36% |\n+| W5 | 20 | 34.54 ms | 34.60 ms | 384 -> 768 CTAs, +0.22% |\n+| W4_cold TTFT | 2 | 1515 ms | 1507 ms | unchanged (prefill) |\n+\n+**So decode parallelism is NOT the residual KV-read gap.** 8 lanes already\n+saturate DRAM with 128 CTAs; doubling to 256 bought 0.4%, and quadrupling the\n+bs=1 CTA count bought 13%. The 0.90 ms/lane vs a 0.72 ms/lane floor is therefore\n+a *device rate* limit for the paged gather, not an occupancy deficit. Close the\n+\"more splits / more parallelism\" direction for W3/W5.\n+\n+## 4. Every non-Triton attention backend is closed on GB10 (audit, do not re-do)\n+\n+| backend | gate that kills it |\n+|---|---|\n+| `triton` (current) | the only usable one |\n+| lean / work-centric decode | `if _is_hip and ...` — hard ROCm gate inside `decode_attention_fwd` |\n+| `trtllm_mha` | `is_xqa_impl = is_sm90 or is_sm120`; `is_sm120()` is *exactly* `(12,0)` (`utils/device.py`), GB10 is `(12,1)` -> no XQA, no fmha_v2, and the trtllm-gen path needs FP8/NVFP4 KV |\n+| `hpc_ops` (Tencent) | kernels ship sm90a only, plus `head_dim == 128` (this model is 256) |\n+| `wave` | needs `wave_lang` (AMD) and `page_size == 1` |\n+| `fa3` / `fa4` | SM90 / SM100-110 (`is_sm100_or_sm110_supported()` deliberately excludes 12x) |\n+| `flashinfer` | quality violation (measured in an earlier segment) |\n+\n+Anything else (qsa, dsa, dsv4, hybrid_*) is model-specific. There is no\n+\"cheaper decode kernel\" lottery to buy on this hardware; the only route is a\n+hand-written Triton kernel at the engine's own call shape.\n+\n+## 5. Why config-only experiments are the cheapest score on this account\n+\n+`confirmation_policy: certified-overlay-final-sampling-v1` certifies a candidate\n+whose diff against a *certified independent_cold ancestor* touches only\n+`ee_runtime.json` **without a cold rebuild**, promoting its first full measure to\n+Pair 1. So the whole loop for a new option is:\n+\n+    submit (2 s) -> build (2 s, read argv) -> quality (6 min) -> measure (18 min)\n+    -> confirm (~35-70 min, reuses the certified binary)\n+\n+Always submit a config experiment with `parent = <the certified ancestor>`\n+(not the previous experiment) so the diff stays a pure overlay over a certified\n+build. Two config items that were each measured separately can be stacked into\n+one candidate later, but stack only after both have a positive single-item\n+measurement — a stack of two unmeasured guesses cannot be attributed and costs a\n+full measure each time.\n",
+      "path": "skills/gb10-runtime-config-knobs.md",
+      "removed_lines": 0,
+      "status": "added",
+      "truncated": false
+    },
+    {
+      "added_lines": 20,
+      "diff": "--- a/skills/gb10-weight-stream-gemm.md\n+++ b/skills/gb10-weight-stream-gemm.md\n@@ -100,6 +100,26 @@\n Payoff if it works: W3 +3.6%, W4_hot +3.5%, W5 +2.5% -> +1.4% weighted\n (W3+W4_hot only, M<=8) up to +1.9% (all lanes).\n \n+## Segment-6 addendum: the narrow-shape gap is NOT kUnroll/MLP, and it is\n+## partly a probe artifact\n+`_config()` pins `(kRows=1, kUnroll=1, 8 warps)` on SM12x; kUnroll>1 was\n+historically blocked by a *coverage* constraint (the in-loop `k < K` guard also\n+had to serve `K % 512 != 0`), not by a measurement, and the H200 path uses\n+kUnroll=2 everywhere. Lifting it on GB10 for `K % 512 == 0` (all of this model's\n+shapes: 2048, 6656) is **dead neutral**: engine `ed333caa` (a034045c + kUnroll=2)\n+screened **W1 1.1926, tpot 16.392 ms, chunk_p95 17.13** against a034045c's\n+confirmed **1.1928 / 16.404 / 17.42**. So nvcc was already software-pipelining\n+the single-load loop, and the 188-200 GB/s of qkv/o_proj is not a missing-MLP\n+effect. Two further caveats on the table above:\n+- The per-shape GB/s come from a pass with a per-call `event.synchronize()`; that\n+  fixed ~5 us is 8% of a 63 us qkv call, so the narrow shapes are probably 10-12%\n+  under the ceiling rather than 20%.\n+- At m >= 2 the engine does not use this kernel at all (`use_hopper_bf16_gemv`\n+  requires `m == 1`), so nothing here can move W3/W5/W4_hot. The engine\n+  aggregate (skills/gb10-whats-left.md) puts the m=8 stream at 212 GB/s, i.e. at\n+  or above the m=1 kernel's own 207.\n+**The m=1 weight stream is closed. Do not write another GEMV for it.**\n+\n ## Where the engine's GEMV dispatch lives (for a future edit)\n `use_hopper_bf16_gemv(m,n,k)` in\n `python/sglang/kernels/ops/gemm/hopper_bf16_gemv.py` (pure predicate, python-only\n",
+      "path": "skills/gb10-weight-stream-gemm.md",
+      "removed_lines": 0,
+      "status": "modified",
+      "truncated": false
+    },
+    {
+      "added_lines": 105,
+      "diff": "--- a/skills/gb10-whats-left.md\n+++ b/skills/gb10-whats-left.md\n@@ -47,6 +47,8 @@\n stream costs the *same* at m=1 and m>=2 and is ~212 GB/s in every scene. Do not\n \"improve\" it: segment 5 built a full small-batch streaming GEMV that measured\n 233-238 GB/s on the wide shapes in isolation and the engine still read a wash.\n+NOTE(seg6): that candidate's kernel was never wired in (skills/\n+gb10-proving-a-dispatch-engages.md), so use the engine aggregate instead.\n \n ## Where the time actually goes (per scene)\n - **W1 16.40 ms** = 16.15 ms of weight stream at ~212 GB/s + ~0.3 ms of\n@@ -65,6 +67,29 @@\n   >= 24576) only moves the max-over-cold-lanes from 1.48 s to 1.44 s because the\n   total work is unchanged. Wave 1 is 4-5 s but the metric is the *median* over\n   waves, so wave 1 does not set the score.\n+\n+## The single-budget form of the same fact (segment 6 — use this one)\n+A decode step moves weights plus every lane's whole KV, and all three decode\n+scenes land on the same effective bandwidth once both are counted:\n+\n+    bytes(scene) = 3.42 GB weights + lanes x 194 MB KV\n+    194 MB = 7 full layers x 12288 tok x 2 kv_heads x 256 dim x 2 (K,V) x 2 B\n+             = 172 MB, plus 21 SWA-511 layers x 511 tok x 2048 B = 22 MB\n+\n+| scene | lanes | bytes | tpot | effective |\n+|---|---|---|---|---|\n+| W1 | 1 | 3.61 GB | 16.40 ms | 220 GB/s |\n+| W3 | 8 | 4.97 GB | 23.87 ms | 208 GB/s |\n+| W5 | 20 | 7.30 GB | 34.70 ms | 210 GB/s |\n+\n+against a measured **239 GB/s** pure-read ceiling (3.42 GB in 14.34 ms). So every\n+decode scene sits at 87-92% of ONE shared budget and there is no per-scene\n+anomaly to exploit — the two-equation fit is not hiding a second effect. The\n+residual ~10% is spread thin: ~308 kernels per step (11 per layer x 28) at ~1 us\n+of graph gap each is 0.25-0.5 ms, the narrow shapes run 188-200 GB/s, and the\n+paged KV gather runs ~215 GB/s. (GEMV jit/csrc is the source of the 194 MB: the\n+model is 28 layers = 7 full + 21 SWA with sliding_window 512, hidden 2048, 8 q\n+heads, **2 kv heads**, head_dim 256, vocab 133120.)\n \n ## The six dead levers (with the killing evidence)\n 1. **Shared-prefix / read-once KV decode** (the 45% block). Two independent\n@@ -106,7 +131,14 @@\n    hopper_bf16_gemv_batched.cuh`, quality-valid, 233-238 GB/s on the wide shapes\n    in isolation) and the engine read a **wash**: `develop_measure` W3 1.0103 /\n    weighted 1.1758 against a034045c's own two measures of W3 1.0109/0.9951 and\n-   weighted 1.1741/1.1587. Do not reopen this.\n+   weighted 1.1741/1.1587. Do not reopen this. **CORRECTION (segment 6): that\n+   candidate (34a82594) never ran the kernel.** Its tree holds only the orphan\n+   `.py` shim — no `hopper_bf16_gemv_batched.cuh`, nothing importing it, no\n+   dispatch branch in `unquant.py` — so `34a82594` is behaviourally identical to\n+   `a034045c` and its \"wash\" is measurement noise, not evidence. The conclusion\n+   survives on the numbers that remain: the engine aggregate puts the m=8\n+   weight stream at 212 GB/s (>= the m=1 GEMV's own 207), and DRAM-clean lm_head\n+   gives cuBLAS m=8 231 GB/s. See skills/gb10-proving-a-dispatch-engages.md.\n 5. **Elementwise / norms: dead by arithmetic** (corrected in segment 5).\n    `silu_and_mul` on [16384, 13312] moves 436 MB in + 218 MB out in 2.8 ms =\n    **233 GB/s**; the two `fused_add_rmsnorm` calls move 2x(67+67) read +\n@@ -122,8 +154,80 @@\n    (`is_sm100_supported()` is major-10 only), so gemv vs torch are the only two\n    backends.\n \n+## Segment 6 additions (see NOTES.md for the numbers)\n+\n+7. **GEMV kUnroll / memory-level parallelism — MEASURED NEUTRAL in segment 6.**\n+   `_config()` pins `(kRows=1, kUnroll=1, 8 warps)` on SM12x, with the comment\n+   that kUnroll must stay 1 \"so the in-loop `k < K` guard also serves\n+   `K % 512 != 0` shapes\" — a *coverage* constraint, not a measurement (the H200\n+   path uses kUnroll=2 for every shape). The MLP argument for lifting it looks\n+   strong: 1 x 16B weight load in flight per warp x 64 warps/SM is ~1 KB against\n+   the ~2 KB of latency needed to hold one SM's 5 GB/s share of the ceiling.\n+   It is wrong. kUnroll=2 for `K % 512 == 0` (both 2048 and 6656 qualify) read\n+   **W1 1.1926 / tpot 16.392 ms against a034045c's confirmed 1.1928 / 16.404** —\n+   dead neutral; nvcc already software-pipelines that loop. Related: the\n+   per-shape probe's own `event.synchronize()` (~5 us/call) is 8% of a 63 us qkv\n+   call, so part of the \"narrow shapes are 20% slow\" gap is a probe artifact, not\n+   a kernel defect. The m=1 weight stream is CLOSED.\n+8. **W4_cold prefill serialisation — hypothesis KILLED in segment 6.** In waves\n+   2/3 one cold lane's TTFT is ~1.0 s and the other's ~2.0 s: two 12K cold\n+   prefills do not fit one 16384-token chunk, so they run as two forwards and the\n+   second lane waits for both. Raising the chunk to 32768 (so 2 x 12288 does fit)\n+   changed **nothing**: waves 2/3 cold TTFTs stayed 1997/1026 and 1999/1032 ms\n+   (previously 2002/1024, 1993/1016). So the scheduler does not merge two pending\n+   cold prefills into one forward just because the token budget allows it — do\n+   not spend again here. The chunk change is still free upside on the 64K\n+   guardrail: `g64k_ttft` 1.291 -> 1.390 (65536 tokens in 2 chunks instead of 4).\n+9. **`page-size 64` — CONFIRMED POSITIVE (engine 639af10f, weighted 1.17101,\n+   +0.40% over a034045c, 2 pairs + replay + independent cold build).** Segment 3's\n+   screen read +1% decode / -1.4% W2; the W2 half was noise (W2 TTFT 982.8 ms vs\n+   984.8/998.3). It does not improve KV contiguity (the NHD layout is token-major,\n+   so a 64-token page is still 64 x 512 B at a 1024 B stride); the win is one page\n+   index per 64 tokens. Cost to note: radix matching becomes 64-token granular, so\n+   a hot prefix of 11770 tokens caches 11712 (W3/W4 hot lanes show 11712).\n+10. **Measurement calibration to carry (segment 6, both directions measured).**\n+   A pair-1 measure over-reads a +0.4-0.7% candidate by **~0.3-0.9%** (1.17446 ->\n+   1.17101 over 2 pairs; segment 2 saw 1.1603 -> 1.1520), and the same engine's\n+   **cold build reads 0.3% slower** than its incremental build\n+   (`cold_over_incremental 0.99706`). A config-only confirm still took **~70 min**\n+   because the Controller ran a fresh independent cold build rather than reusing\n+   the certified overlay.\n+\n+## Segment 7 additions (run `wbv3-v32-seg2`)\n+\n+11. **Decode-attention CTA count — CONFIG WIN, but it is not the KV gap.**\n+    `--triton-attention-num-kv-splits 8 -> 16` measured **+0.60% weighted**\n+    (engine `1439e101`, pair 1: 1.17808 vs parent 1.17101, every scene positive).\n+    Why it is a global knob: in graph-captured decode every request uses\n+    `max_kv_splits` verbatim (`cuda_graph_num_kv_splits = full(max_kv_splits)`),\n+    so #CTAs = `2 x bs_pad x splits`. The gain is concentrated where the grid was\n+    tiny: G64K tpot 25.0 -> 21.7 ms (-13%, 16 -> 32 CTAs), W2 tpot 18.19 ->\n+    17.58 ms, while W3 (+0.36%, 128 -> 256 CTAs) and W5 (+0.22%, 384 -> 768)\n+    barely moved. **That kills the hypothesis that the residual KV read\n+    (0.90 vs 0.72 ms/lane) is an occupancy/parallelism deficit** — 8 lanes with\n+    128 CTAs already saturate DRAM. Do not spend further splits or a\n+    work-stealing/lean-style decode kernel on W3/W5. Full table, formula and the\n+    experiment recipe: skills/gb10-runtime-config-knobs.md.\n+12. **No non-Triton attention backend exists on GB10** (audited, not assumed):\n+    lean decode is `_is_hip`-gated; `trtllm_mha` needs `is_sm90 or is_sm120` and\n+    `is_sm120()` is exactly `(12,0)` so GB10 `(12,1)` gets neither XQA nor\n+    fmha_v2; `hpc_ops` ships sm90a + needs head_dim 128; `wave` needs AMD\n+    `wave_lang` and page_size 1; fa3/fa4 need SM90/SM100-110. So the only route\n+    to a faster decode attention is a hand-written Triton kernel at the engine's\n+    own call shape, and §11 removes the best argument for one.\n+13. **Verify every knob through the resolved argv.** `develop_build` on a\n+    config-only candidate is 2-3 s and prints `data.runtime.argv`; the documented\n+    key list is a subset of what the resolver accepts (`triton-attention-num-kv-splits`\n+    is not in the protocol text but works). Never spend a quality/measure round\n+    trip on an assumption about whether a key landed.\n+\n ## Rules for the next session\n - Compute the weighted value of an idea *before* building it (table above).\n+- Prove a knob landed by reading `data.runtime.argv` from `develop_build` (2 s).\n+  Pure-config diffs are the cheapest score available: submit them with\n+  `parent = <certified independent_cold ancestor>` so the confirm reuses the\n+  binary, and only stack two config items after each has its own positive\n+  measure.\n - A source change costs build + quality + screen ~15 min, then measure 17 min,\n   then confirm ~50-100 min. A pure `ee_runtime.json` change is now certified\n   without a cold rebuild (confirmation_policy certified-overlay-final-sampling-v1)\n",
+      "path": "skills/gb10-whats-left.md",
+      "removed_lines": 1,
+      "status": "modified",
+      "truncated": false
+    }
+  ],
+  "diff_left": "4620124e34ea507bef4698feeb2201e23cf6fcf50f2760f8217d0a86d8c7bd44",
+  "diff_right": "ae81b8fe4c9f15eeff8b1d598bb3ae8ca9462744a18fe6b93e36f5d1c6d46bc5",
+  "loaded_harness": null,
+  "versions": [
+    {
+      "evidence": {
+        "activated": false,
+        "attached_sessions": [],
+        "invoked_tools": 0,
+        "prompt_loaded_turns": 0,
+        "submitted": false
+      },
+      "files": [
+        "memory/NOTES.md",
+        "prompts/START_HERE.md",
+        "skills/gb10-batched-weight-stream-gemm.md",
+        "skills/gb10-decode-bandwidth-analysis.md",
+        "skills/gb10-decode-cost-model.md",
+        "skills/gb10-diagnostic-recipes.md",
+        "skills/gb10-prefill-attention.md",
+        "skills/gb10-prefill-chunking.md",
+        "skills/gb10-weight-stream-gemm.md",
+        "skills/gb10-whats-left.md",
+        "skills/sglang-gb10-engine-workflow.md",
+        "skills/shared-prefix-decode-plan.md"
+      ],
+      "id": "4620124e34ea507bef4698feeb2201e23cf6fcf50f2760f8217d0a86d8c7bd44",
+      "load": {
+        "extensions": [],
+        "memory": [
+          "memory/NOTES.md"
+        ],
+        "prompts": [
+          "prompts/START_HERE.md"
+        ],
+        "skills": [
+          "skills/gb10-batched-weight-stream-gemm.md",
+          "skills/gb10-decode-bandwidth-analysis.md",
+          "skills/gb10-decode-cost-model.md",
+          "skills/gb10-diagnostic-recipes.md",
+          "skills/gb10-prefill-attention.md",
+          "skills/gb10-prefill-chunking.md",
+          "skills/gb10-weight-stream-gemm.md",
+          "skills/gb10-whats-left.md",
+          "skills/sglang-gb10-engine-workflow.md",
+          "skills/shared-prefix-decode-plan.md"
+        ],
+        "workflows": []
+      }
+    },
+    {
+      "evidence": {
+        "activated": false,
+        "attached_sessions": [],
+        "invoked_tools": 0,
+        "prompt_loaded_turns": 0,
+        "submitted": false
+      },
+      "files": [
+        "memory/NOTES.md",
+        "prompts/START_HERE.md",
+        "skills/gb10-decode-bandwidth-analysis.md",
+        "skills/gb10-decode-cost-model.md",
+        "skills/gb10-diagnostic-recipes.md",
+        "skills/gb10-prefill-attention.md",
+        "skills/gb10-prefill-chunking.md",
+        "skills/sglang-gb10-engine-workflow.md",
+        "skills/shared-prefix-decode-plan.md"
+      ],
+      "id": "4762d6609f825f84bc13b48b7c000a215589ac35d7b49465553fe7c47afb7119",
+      "load": {
+        "extensions": [],
+        "memory": [
+          "memory/NOTES.md"
+        ],
+        "prompts": [
+          "prompts/START_HERE.md"
+        ],
+        "skills": [
+          "skills/gb10-prefill-chunking.md",
+          "skills/gb10-prefill-attention.md",
+          "skills/gb10-decode-cost-model.md",
+          "skills/gb10-diagnostic-recipes.md",
+          "skills/sglang-gb10-engine-workflow.md",
+          "skills/shared-prefix-decode-plan.md",
+          "skills/gb10-decode-bandwidth-analysis.md"
+        ],
+        "workflows": []
+      }
+    },
+    {
+      "evidence": {
+        "activated": false,
+        "attached_sessions": [],
+        "invoked_tools": 0,
+        "prompt_loaded_turns": 0,
+        "submitted": false
+      },
+      "files": [
+        "memory/NOTES.md",
+        "prompts/START_HERE.md",
+        "skills/gb10-decode-bandwidth-analysis.md",
+        "skills/sglang-gb10-engine-workflow.md",
+        "skills/shared-prefix-decode-plan.md",
+        "workflows/tiered-evaluation.md"
+      ],
+      "id": "596688467ccaa9964aaccd2b3d6c810ba2c768c9c5bf2d7f5c33cb3dabcb6dd1",
+      "load": {
+        "extensions": [],
+        "memory": [
+          "memory/NOTES.md"
+        ],
+        "prompts": [
+          "prompts/START_HERE.md"
+        ],
+        "skills": [
+          "skills/sglang-gb10-engine-workflow.md",
+          "skills/gb10-decode-bandwidth-analysis.md",
+          "skills/shared-prefix-decode-plan.md"
+        ],
+        "workflows": [
+          "workflows/tiered-evaluation.md"
+        ]
+      }
+    },
+    {
+      "evidence": {
+        "activated": false,
+        "attached_sessions": [],
+        "invoked_tools": 0,
+        "prompt_loaded_turns": 0,
+        "submitted": false
+      },
+      "files": [
+        "memory/NOTES.md",
+        "prompts/START_HERE.md",
+        "skills/gb10-decode-bandwidth-analysis.md",
+        "skills/gb10-decode-cost-model.md",
+        "skills/gb10-diagnostic-recipes.md",
+        "skills/gb10-prefill-attention.md",
+        "skills/sglang-gb10-engine-workflow.md",
+        "skills/shared-prefix-decode-plan.md"
+      ],
+      "id": "6e1b02f4c93cb14e022ae01c48d87b2a7e75566f8d5869ec87e8ac8991519262",
+      "load": {
+        "extensions": [],
+        "memory": [
+          "memory/NOTES.md"
+        ],
+        "prompts": [
+          "prompts/START_HERE.md"
+        ],
+        "skills": [
+          "skills/gb10-decode-cost-model.md",
+          "skills/gb10-decode-bandwidth-analysis.md",
+          "skills/gb10-diagnostic-recipes.md",
+          "skills/gb10-prefill-attention.md",
+          "skills/sglang-gb10-engine-workflow.md",
+          "skills/shared-prefix-decode-plan.md"
+        ],
+        "workflows": []
+      }
+    },
+    {
+      "evidence": {
+        "activated": false,
+        "attached_sessions": [],
+        "invoked_tools": 0,
+        "prompt_loaded_turns": 0,
+        "submitted": false
+      },
+      "files": [
+        "memory/NOTES.md",
+        "prompts/START_HERE.md",
+        "skills/gb10-decode-bandwidth-analysis.md",
+        "skills/gb10-decode-cost-model.md",
+        "skills/gb10-prefill-attention.md",
+        "skills/sglang-gb10-engine-workflow.md",
+        "skills/shared-prefix-decode-plan.md",
+        "workflows/tiered-evaluation.md"
+      ],
+      "id": "79308692986711d5ed81a16c9b5e275ef7bf711841f580688319bc26d3380c13",
+      "load": {
+        "extensions": [],
+        "memory": [
+          "memory/NOTES.md"
+        ],
+        "prompts": [
+          "prompts/START_HERE.md"
+        ],
+        "skills": [
+          "skills/gb10-decode-cost-model.md",
+          "skills/gb10-decode-bandwidth-analysis.md",
+          "skills/gb10-prefill-attention.md",
+          "skills/sglang-gb10-engine-workflow.md",
+          "skills/shared-prefix-decode-plan.md"
+        ],
+        "workflows": [
+          "workflows/tiered-evaluation.md"
+        ]
+      }
+    },
+    {
+      "evidence": {
+        "activated": false,
+        "attached_sessions": [],
+        "invoked_tools": 0,
+        "prompt_loaded_turns": 0,
+        "submitted": false
+      },
+      "files": [
+        "memory/NOTES.md",
+        "prompts/START_HERE.md",
+        "skills/gb10-decode-bandwidth-analysis.md",
+        "skills/sglang-gb10-engine-workflow.md",
+        "skills/shared-prefix-decode-plan.md",
+        "workflows/tiered-evaluation.md"
+      ],
+      "id": "7d75808d241c9940aef1de2a91d7c41f4d0fa72119cbf1fc6ba6de8f07b803f1",
+      "load": {
+        "extensions": [],
+        "memory": [
+          "memory/NOTES.md"
+        ],
+        "prompts": [
+          "prompts/START_HERE.md"
+        ],
+        "skills": [
+          "skills/sglang-gb10-engine-workflow.md",
+          "skills/gb10-decode-bandwidth-analysis.md",
+          "skills/shared-prefix-decode-plan.md"
+        ],
+        "workflows": [
+          "workflows/tiered-evaluation.md"
+        ]
+      }
+    },
+    {
+      "evidence": {
+        "activated": false,
+        "attached_sessions": [],
+        "invoked_tools": 0,
+        "prompt_loaded_turns": 0,
+        "submitted": false
+      },
+      "files": [
+        "memory/NOTES.md",
+        "prompts/START_HERE.md",
+        "skills/gb10-decode-bandwidth-analysis.md",
+        "skills/gb10-decode-cost-model.md",
+        "skills/gb10-diagnostic-recipes.md",
+        "skills/gb10-prefill-attention.md",
+        "skills/sglang-gb10-engine-workflow.md",
+        "skills/shared-prefix-decode-plan.md"
+      ],
+      "id": "8368f680756b75d97acc10cdd4e1d5aaae17adb40c195d098af58752a697f0aa",
+      "load": {
+        "extensions": [],
+        "memory": [
+          "memory/NOTES.md"
+        ],
+        "prompts": [
+          "prompts/START_HERE.md"
+        ],
+        "skills": [
+          "skills/gb10-decode-cost-model.md",
+          "skills/gb10-decode-bandwidth-analysis.md",
+          "skills/gb10-diagnostic-recipes.md",
+          "skills/gb10-prefill-attention.md",
+          "skills/sglang-gb10-engine-workflow.md",
+          "skills/shared-prefix-decode-plan.md"
+        ],
+        "workflows": []
+      }
+    },
+    {
+      "evidence": {
+        "activated": false,
+        "attached_sessions": [],
+        "invoked_tools": 0,
+        "prompt_loaded_turns": 0,
+        "submitted": false
+      },
+      "files": [
+        "memory/NOTES.md",
+        "prompts/START_HERE.md",
+        "skills/gb10-decode-bandwidth-analysis.md",
+        "skills/gb10-decode-cost-model.md",
+        "skills/gb10-diagnostic-recipes.md",
+        "skills/gb10-prefill-attention.md",
+        "skills/gb10-prefill-chunking.md",
+        "skills/sglang-gb10-engine-workflow.md",
+        "skills/shared-prefix-decode-plan.md"
+      ],
+      "id": "9c669e029d649395d33d51af12e9b4b9e68d73dde46baeb2ebf8857a94411db9",
+      "load": {
+        "extensions": [],
+        "memory": [
+          "memory/NOTES.md"
+        ],
+        "prompts": [
+          "prompts/START_HERE.md"
+        ],
+        "skills": [
+          "skills/gb10-prefill-chunking.md",
+          "skills/gb10-prefill-attention.md",
+          "skills/gb10-decode-cost-model.md",
+          "skills/gb10-diagnostic-recipes.md",
+          "skills/sglang-gb10-engine-workflow.md",
+          "skills/shared-prefix-decode-plan.md",
+          "skills/gb10-decode-bandwidth-analysis.md"
+        ],
+        "workflows": []
+      }
+    },
+    {
+      "evidence": {
+        "activated": false,
+        "attached_sessions": [],
+        "invoked_tools": 0,
+        "prompt_loaded_turns": 0,
+        "submitted": false
+      },
+      "files": [
+        "memory/NOTES.md",
+        "prompts/START_HERE.md",
+        "skills/gb10-decode-bandwidth-analysis.md",
+        "skills/gb10-decode-cost-model.md",
+        "skills/gb10-diagnostic-recipes.md",
+        "skills/gb10-prefill-attention.md",
+        "skills/gb10-prefill-chunking.md",
+        "skills/sglang-gb10-engine-workflow.md",
+        "skills/shared-prefix-decode-plan.md"
+      ],
+      "id": "a3cecfd46bee9e961d89cf6e22e4ce405284f7ecafc625dac5c5285aba39ce39",
+      "load": {
+        "extensions": [],
+        "memory": [
+          "memory/NOTES.md"
+        ],
+        "prompts": [
+          "prompts/START_HERE.md"
+        ],
+        "skills": [
+          "skills/gb10-prefill-chunking.md",
+          "skills/gb10-prefill-attention.md",
+          "skills/gb10-decode-cost-model.md",
+          "skills/gb10-diagnostic-recipes.md",
+          "skills/sglang-gb10-engine-workflow.md",
+          "skills/shared-prefix-decode-plan.md",
+          "skills/gb10-decode-bandwidth-analysis.md"
+        ],
+        "workflows": []
+      }
+    },
+    {
+      "evidence": {
+        "activated": true,
+        "attached_sessions": [
+          1
+        ],
+        "invoked_tools": 0,
+        "prompt_loaded_turns": 124,
+        "submitted": false
+      },
+      "files": [
+        "memory/NOTES.md",
+        "prompts/START_HERE.md",
+        "skills/gb10-batched-weight-stream-gemm.md",
+        "skills/gb10-decode-bandwidth-analysis.md",
+        "skills/gb10-decode-cost-model.md",
+        "skills/gb10-diagnostic-recipes.md",
+        "skills/gb10-prefill-attention.md",
+        "skills/gb10-prefill-chunking.md",
+        "skills/gb10-proving-a-dispatch-engages.md",
+        "skills/gb10-runtime-config-knobs.md",
+        "skills/gb10-weight-stream-gemm.md",
+        "skills/gb10-whats-left.md",
+        "skills/sglang-gb10-engine-workflow.md",
+        "skills/shared-prefix-decode-plan.md"
+      ],
+      "id": "ae81b8fe4c9f15eeff8b1d598bb3ae8ca9462744a18fe6b93e36f5d1c6d46bc5",
+      "load": {
+        "extensions": [],
+        "memory": [
+          "memory/NOTES.md"
+        ],
+        "prompts": [
+          "prompts/START_HERE.md"
+        ],
+        "skills": [
+          "skills/gb10-batched-weight-stream-gemm.md",
+          "skills/gb10-decode-bandwidth-analysis.md",
+          "skills/gb10-decode-cost-model.md",
+          "skills/gb10-diagnostic-recipes.md",
+          "skills/gb10-prefill-attention.md",
+          "skills/gb10-prefill-chunking.md",
+          "skills/gb10-proving-a-dispatch-engages.md",
+          "skills/gb10-runtime-config-knobs.md",
+          "skills/gb10-weight-stream-gemm.md",
+          "skills/gb10-whats-left.md",
+          "skills/sglang-gb10-engine-workflow.md",
+          "skills/shared-prefix-decode-plan.md"
+        ],
+        "workflows": []
+      }
+    },
+    {
+      "evidence": {
+        "activated": false,
+        "attached_sessions": [],
+        "invoked_tools": 0,
+        "prompt_loaded_turns": 0,
+        "submitted": false
+      },
+      "files": [
+        "memory/NOTES.md",
+        "prompts/START_HERE.md",
+        "skills/gb10-decode-bandwidth-analysis.md",
+        "skills/sglang-gb10-engine-workflow.md",
+        "skills/shared-prefix-decode-plan.md",
+        "workflows/tiered-evaluation.md"
+      ],
+      "id": "b1070e5325d5d0d834dda5266119aad17a52a22fe7ca0a3621b9f0c88f1fb747",
+      "load": {
+        "extensions": [],
+        "memory": [
+          "memory/NOTES.md"
+        ],
+        "prompts": [
+          "prompts/START_HERE.md"
+        ],
+        "skills": [
+          "skills/sglang-gb10-engine-workflow.md",
+          "skills/gb10-decode-bandwidth-analysis.md",
+          "skills/shared-prefix-decode-plan.md"
+        ],
+        "workflows": [
+          "workflows/tiered-evaluation.md"
+        ]
+      }
+    },
+    {
+      "evidence": {
+        "activated": false,
+        "attached_sessions": [],
+        "invoked_tools": 0,
+        "prompt_loaded_turns": 0,
+        "submitted": false
+      },
+      "files": [
+        "memory/NOTES.md",
+        "prompts/START_HERE.md",
+        "skills/gb10-decode-bandwidth-analysis.md",
+        "skills/gb10-decode-cost-model.md",
+        "skills/gb10-diagnostic-recipes.md",
+        "skills/gb10-prefill-attention.md",
+        "skills/gb10-prefill-chunking.md",
+        "skills/gb10-weight-stream-gemm.md",
+        "skills/sglang-gb10-engine-workflow.md",
+        "skills/shared-prefix-decode-plan.md"
+      ],
+      "id": "b3699f49bafc52325b827477c2195d9f57fbd700773016b1b1ee3ffe097265ae",
+      "load": {
+        "extensions": [],
+        "memory": [
+          "memory/NOTES.md"
+        ],
+        "prompts": [
+          "prompts/START_HERE.md"
+        ],
+        "skills": [
+          "skills/gb10-decode-bandwidth-analysis.md",
+          "skills/gb10-decode-cost-model.md",
+          "skills/gb10-diagnostic-recipes.md",
+          "skills/gb10-prefill-attention.md",
+          "skills/gb10-prefill-chunking.md",
+          "skills/gb10-weight-stream-gemm.md",
+          "skills/sglang-gb10-engine-workflow.md",
+          "skills/shared-prefix-decode-plan.md"
+        ],
+        "workflows": []
+      }
+    },
+    {
+      "evidence": {
+        "activated": false,
+        "attached_sessions": [],
+        "invoked_tools": 0,
+        "prompt_loaded_turns": 0,
+        "submitted": false
+      },
+      "files": [],
+      "id": "bc84d1bad36adfd3a324474ec39a66d27c9ce432033d9799eed0caeb51aad373",
+      "load": {
+        "extensions": [],
+        "memory": [],
+        "prompts": [],
+        "skills": [],
+        "workflows": []
+      }
+    },
+    {
+      "evidence": {
+        "activated": false,
+        "attached_sessions": [],
+        "invoked_tools": 0,
+        "prompt_loaded_turns": 0,
+        "submitted": false
+      },
+      "files": [
+        "memory/NOTES.md",
+        "prompts/START_HERE.md",
+        "skills/gb10-batched-weight-stream-gemm.md",
+        "skills/gb10-decode-bandwidth-analysis.md",
+        "skills/gb10-decode-cost-model.md",
+        "skills/gb10-diagnostic-recipes.md",
+        "skills/gb10-prefill-attention.md",
+        "skills/gb10-prefill-chunking.md",
+        "skills/gb10-proving-a-dispatch-engages.md",
+        "skills/gb10-weight-stream-gemm.md",
+        "skills/gb10-whats-left.md",
+        "skills/sglang-gb10-engine-workflow.md",
+        "skills/shared-prefix-decode-plan.md"
+      ],
+      "id": "bd44cf25582b2399b14b867e094a38f0b73d16c21ab257db12dad18c72cdf31b",
+      "load": {
+        "extensions": [],
+        "memory": [
+          "memory/NOTES.md"
+        ],
+        "prompts": [
+          "prompts/START_HERE.md"
+        ],
+        "skills": [
+          "skills/gb10-batched-weight-stream-gemm.md",
+          "skills/gb10-decode-bandwidth-analysis.md",
+          "skills/gb10-decode-cost-model.md",
+          "skills/gb10-diagnostic-recipes.md",
+          "skills/gb10-prefill-attention.md",
+          "skills/gb10-prefill-chunking.md",
+          "skills/gb10-proving-a-dispatch-engages.md",
+          "skills/gb10-weight-stream-gemm.md",
+          "skills/gb10-whats-left.md",
+          "skills/sglang-gb10-engine-workflow.md",
+          "skills/shared-prefix-decode-plan.md"
+        ],
+        "workflows": []
+      }
+    },
+    {
+      "evidence": {
+        "activated": false,
+        "attached_sessions": [],
+        "invoked_tools": 0,
+        "prompt_loaded_turns": 0,
+        "submitted": false
+      },
+      "files": [
+        "memory/NOTES.md",
+        "prompts/START_HERE.md",
+        "skills/gb10-decode-bandwidth-analysis.md",
+        "skills/gb10-prefill-attention.md",
+        "skills/sglang-gb10-engine-workflow.md",
+        "skills/shared-prefix-decode-plan.md",
+        "workflows/tiered-evaluation.md"
+      ],
+      "id": "f14fbd170b92e8251d72c76a6f79991cf0cb46b45ca60c3b3b1cdcedc5bea916",
+      "load": {
+        "extensions": [],
+        "memory": [
+          "memory/NOTES.md"
+        ],
+        "prompts": [
+          "prompts/START_HERE.md"
+        ],
+        "skills": [
+          "skills/gb10-prefill-attention.md",
+          "skills/gb10-decode-bandwidth-analysis.md",
+          "skills/sglang-gb10-engine-workflow.md",
+          "skills/shared-prefix-decode-plan.md"
+        ],
+        "workflows": [
+          "workflows/tiered-evaluation.md"
+        ]
+      }
+    },
+    {
+      "evidence": {
+        "activated": false,
+        "attached_sessions": [],
+        "invoked_tools": 0,
+        "prompt_loaded_turns": 0,
+        "submitted": false
+      },
+      "files": [
+        "memory/NOTES.md",
+        "prompts/START_HERE.md",
+        "skills/gb10-decode-bandwidth-analysis.md",
+        "skills/gb10-decode-cost-model.md",
+        "skills/gb10-diagnostic-recipes.md",
+        "skills/gb10-prefill-attention.md",
+        "skills/gb10-prefill-chunking.md",
+        "skills/gb10-weight-stream-gemm.md",
+        "skills/gb10-whats-left.md",
+        "skills/sglang-gb10-engine-workflow.md",
+        "skills/shared-prefix-decode-plan.md"
+      ],
+      "id": "f612ee0cfad75f7420d4ab5ad48affb1855a6d575460a6be857440f4d3a04c44",
+      "load": {
+        "extensions": [],
+        "memory": [
+          "memory/NOTES.md"
+        ],
+        "prompts": [
+          "prompts/START_HERE.md"
+        ],
+        "skills": [
+          "skills/gb10-whats-left.md",
+          "skills/gb10-decode-cost-model.md",
+          "skills/gb10-decode-bandwidth-analysis.md",
+          "skills/gb10-diagnostic-recipes.md",
+          "skills/gb10-prefill-attention.md",
+          "skills/gb10-prefill-chunking.md",
+          "skills/gb10-weight-stream-gemm.md",
+          "skills/shared-prefix-decode-plan.md",
+          "skills/sglang-gb10-engine-workflow.md"
+        ],
+        "workflows": []
+      }
+    },
+    {
+      "evidence": {
+        "activated": false,
+        "attached_sessions": [],
+        "invoked_tools": 0,
+        "prompt_loaded_turns": 0,
+        "submitted": false
+      },
+      "files": [
+        "memory/NOTES.md",
+        "prompts/START_HERE.md",
+        "skills/gb10-decode-bandwidth-analysis.md",
+        "skills/gb10-decode-cost-model.md",
+        "skills/gb10-diagnostic-recipes.md",
+        "skills/gb10-prefill-attention.md",
+        "skills/gb10-prefill-chunking.md",
+        "skills/sglang-gb10-engine-workflow.md",
+        "skills/shared-prefix-decode-plan.md"
+      ],
+      "id": "f96116e40b3b3f8a7472fe8d036891e54fa59ebdc8f65e5f029cb2bde41a1136",
+      "load": {
+        "extensions": [],
+        "memory": [
+          "memory/NOTES.md"
+        ],
+        "prompts": [
+          "prompts/START_HERE.md"
+        ],
+        "skills": [
+          "skills/gb10-prefill-chunking.md",
+          "skills/gb10-prefill-attention.md",
+          "skills/gb10-decode-cost-model.md",
+          "skills/gb10-diagnostic-recipes.md",
+          "skills/sglang-gb10-engine-workflow.md",
+          "skills/shared-prefix-decode-plan.md",
+          "skills/gb10-decode-bandwidth-analysis.md"
+        ],
+        "workflows": []
+      }
+    }
+  ]
+}

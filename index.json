@@ -1,0 +1,990 @@
+{
+  "schema": "evolveengine-observatory-public-export-v1",
+  "exported_utc": "2026-12-03T05:54:04.458379+00:00",
+  "repository": "https://github.com/Nana1mi/EvolveEngine",
+  "branch": "observatory-snapshots",
+  "run_lineage": [
+    "wbv3-seg1-2-v3",
+    "wbv3-v31-seg3-5",
+    "wbv3-v31-seg6-8",
+    "wbv3-v32-seg1",
+    "wbv3-v32-seg2",
+    "wbv3-v32-seg3",
+    "wbv3-v32-live"
+  ],
+  "runs": {
+    "wbv3-seg1-2-v3": {
+      "status": "paused",
+      "scoring_version": "workbuddy-agent-serving-v3",
+      "active_harness": "0c110e40390310a4a915dd56443fe3065e6ee530050a028388213330247699e5",
+      "versions": 11,
+      "points": 6,
+      "events": 1164,
+      "trace_turns": 491,
+      "build_summaries": [
+        {
+          "engine": "9c322f93f6e9",
+          "build": "6ae76743d8ea",
+          "status": "provisional_needs_confirmation",
+          "pairs": 1,
+          "weighted_score": 1.0147146150036848,
+          "scene_ratios": {
+            "W1": 1.0482578631781947,
+            "W2": 0.9948615910845388,
+            "W3": 1.007686553899813,
+            "W4_cold": 1.010652197344213,
+            "W4_hot": 1.0397175283680011,
+            "W5": 1.0066276796262086
+          },
+          "guardrail_ratios": {
+            "chunk_p95": 1.0067944201598753,
+            "g64k_decode": 1.0329169268731204,
+            "g64k_ttft": 1.005468447663401,
+            "w4_cold_e2e": 0.995235709565289
+          },
+          "below_floor": [],
+          "uncertain_scenes": []
+        },
+        {
+          "engine": "9c322f93f6e9",
+          "build": "6f795434b773",
+          "status": "inconclusive",
+          "pairs": 3,
+          "weighted_score": 1.0075316214124008,
+          "scene_ratios": {
+            "W1": 1.0641864890144537,
+            "W2": 0.99000188532745,
+            "W3": 0.9995838373604732,
+            "W4_cold": 1.0085301486440628,
+            "W4_hot": 1.016513724478714,
+            "W5": 0.9958224426289757
+          },
+          "guardrail_ratios": {
+            "chunk_p95": 1.001770579895377,
+            "g64k_decode": 1.0430099981121495,
+            "g64k_ttft": 1.0042556081056875,
+            "w4_cold_e2e": 1.0234183526725056
+          },
+          "below_floor": [],
+          "uncertain_scenes": [
+            "w4_cold_e2e"
+          ]
+        },
+        {
+          "engine": "1c59cae084dc",
+          "build": "c48d55c60446",
+          "status": "provisional_needs_confirmation",
+          "pairs": 1,
+          "weighted_score": 1.011927892754188,
+          "scene_ratios": {
+            "W1": 1.063321618344252,
+            "W2": 0.9997464751939819,
+            "W3": 1.0099592888963915,
+            "W4_cold": 1.008463471146655,
+            "W4_hot": 1.017403938779853,
+            "W5": 0.9971329719086369
+          },
+          "guardrail_ratios": {
+            "chunk_p95": 0.9807382799752054,
+            "g64k_decode": 1.0453533986736707,
+            "g64k_ttft": 1.0084484718500668,
+            "w4_cold_e2e": 1.3250063446253548
+          },
+          "below_floor": [],
+          "uncertain_scenes": []
+        },
+        {
+          "engine": "0d4d8b146438",
+          "build": "d4cfc4bab474",
+          "status": "regression",
+          "pairs": 1,
+          "weighted_score": 1.002687833100178,
+          "scene_ratios": {
+            "W1": 1.0611321045470983,
+            "W2": 0.9811936442673598,
+            "W3": 1.0045995542945951,
+            "W4_cold": 0.9940471941412153,
+            "W4_hot": 1.006455953172582,
+            "W5": 0.9919399795823347
+          },
+          "guardrail_ratios": {
+            "chunk_p95": 0.9851279461087348,
+            "g64k_decode": 1.042344795401512,
+            "g64k_ttft": 1.0014456271723078,
+            "w4_cold_e2e": 0.9722248566326488
+          },
+          "below_floor": [
+            "W2"
+          ],
+          "uncertain_scenes": []
+        }
+      ],
+      "files": {
+        "wbv3-seg1-2-v3/snapshot.json": {
+          "bytes": 601406,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-seg1-2-v3/snapshot.json"
+        },
+        "wbv3-seg1-2-v3/harness.json": {
+          "bytes": 751,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-seg1-2-v3/harness.json"
+        },
+        "wbv3-seg1-2-v3/waterfall.json": {
+          "bytes": 388552,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-seg1-2-v3/waterfall.json"
+        },
+        "wbv3-seg1-2-v3/context.json": {
+          "bytes": 195201,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-seg1-2-v3/context.json"
+        },
+        "wbv3-seg1-2-v3/trace_summary.json": {
+          "bytes": 434464,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-seg1-2-v3/trace_summary.json"
+        },
+        "wbv3-seg1-2-v3/candidates/0d4d8b146438.json": {
+          "bytes": 222529,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-seg1-2-v3/candidates/0d4d8b146438.json"
+        },
+        "wbv3-seg1-2-v3/candidates/1c59cae084dc.json": {
+          "bytes": 17495,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-seg1-2-v3/candidates/1c59cae084dc.json"
+        },
+        "wbv3-seg1-2-v3/candidates/9c322f93f6e9.json": {
+          "bytes": 54903,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-seg1-2-v3/candidates/9c322f93f6e9.json"
+        }
+      },
+      "candidates": {
+        "0d4d8b146438": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-seg1-2-v3/candidates/0d4d8b146438.json",
+        "1c59cae084dc": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-seg1-2-v3/candidates/1c59cae084dc.json",
+        "9c322f93f6e9": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-seg1-2-v3/candidates/9c322f93f6e9.json"
+      }
+    },
+    "wbv3-v31-seg3-5": {
+      "status": "failed_or_interrupted",
+      "scoring_version": "workbuddy-agent-serving-v3.1",
+      "active_harness": "287139e4fea4302c72fbe535a46a1dd7653d2072714a233b0bffb7f52087002e",
+      "versions": 15,
+      "points": 6,
+      "events": 1260,
+      "trace_turns": 531,
+      "build_summaries": [
+        {
+          "engine": "9c322f93f6e9",
+          "build": "ef3a1a7a5799",
+          "status": "provisional_needs_confirmation",
+          "pairs": 1,
+          "weighted_score": 1.0148972674721095,
+          "scene_ratios": {
+            "W1": 1.0628298002457157,
+            "W2": 1.0079454821191205,
+            "W3": 1.00838964384523,
+            "W4_cold": 1.016542910993252,
+            "W4_hot": 1.0112184153846873,
+            "W5": 1.006438604907341
+          },
+          "guardrail_ratios": {
+            "chunk_p95": 1.0097553048331593,
+            "g64k_decode": 1.0473865667967004,
+            "g64k_ttft": 1.0117974438645503,
+            "w4_cold_e2e": 1.002022598481481
+          },
+          "below_floor": [],
+          "uncertain_scenes": []
+        },
+        {
+          "engine": "9c322f93f6e9",
+          "build": "a7d6e01db39b",
+          "status": "regression",
+          "pairs": 2,
+          "weighted_score": 1.0042485962833805,
+          "scene_ratios": {
+            "W1": 1.0637972087107814,
+            "W2": 0.9805457580971163,
+            "W3": 1.0032248546375786,
+            "W4_cold": 0.9976446141405648,
+            "W4_hot": 1.0057515048932815,
+            "W5": 0.9984540332272707
+          },
+          "guardrail_ratios": {
+            "chunk_p95": 0.9883433188727814,
+            "g64k_decode": 1.0410150871662378,
+            "g64k_ttft": 0.9996864206555789,
+            "w4_cold_e2e": 1.0055272470455034
+          },
+          "below_floor": [
+            "W2"
+          ],
+          "uncertain_scenes": []
+        },
+        {
+          "engine": "045ffa61a516",
+          "build": "c86825f64e44",
+          "status": "provisional_needs_confirmation",
+          "pairs": 1,
+          "weighted_score": 1.1152317951987334,
+          "scene_ratios": {
+            "W1": 1.0616372789533353,
+            "W2": 1.3526452985786777,
+            "W3": 1.012366888924369,
+            "W4_cold": 1.3738314231585556,
+            "W4_hot": 1.0489483450525177,
+            "W5": 0.9994512402892154
+          },
+          "guardrail_ratios": {
+            "chunk_p95": 0.9928289288762044,
+            "g64k_decode": 1.0502158910317134,
+            "g64k_ttft": 1.2018882030125284,
+            "w4_cold_e2e": 1.0305258662979906
+          },
+          "below_floor": [],
+          "uncertain_scenes": []
+        },
+        {
+          "engine": "045ffa61a516",
+          "build": "763e2d0b4e62",
+          "status": "eligible",
+          "pairs": 2,
+          "weighted_score": 1.113021644367624,
+          "scene_ratios": {
+            "W1": 1.0596844066284479,
+            "W2": 1.3615643593415794,
+            "W3": 1.002429600904948,
+            "W4_cold": 1.3883472778759443,
+            "W4_hot": 1.0330244398679633,
+            "W5": 1.0014453664049323
+          },
+          "guardrail_ratios": {
+            "chunk_p95": 0.9979147558420314,
+            "g64k_decode": 1.0408509997170765,
+            "g64k_ttft": 1.199873898605012,
+            "w4_cold_e2e": 1.026949509253969
+          },
+          "below_floor": [],
+          "uncertain_scenes": []
+        }
+      ],
+      "files": {
+        "wbv3-v31-seg3-5/snapshot.json": {
+          "bytes": 637270,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v31-seg3-5/snapshot.json"
+        },
+        "wbv3-v31-seg3-5/harness.json": {
+          "bytes": 41462,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v31-seg3-5/harness.json"
+        },
+        "wbv3-v31-seg3-5/waterfall.json": {
+          "bytes": 417258,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v31-seg3-5/waterfall.json"
+        },
+        "wbv3-v31-seg3-5/context.json": {
+          "bytes": 208904,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v31-seg3-5/context.json"
+        },
+        "wbv3-v31-seg3-5/trace_summary.json": {
+          "bytes": 466222,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v31-seg3-5/trace_summary.json"
+        },
+        "wbv3-v31-seg3-5/candidates/045ffa61a516.json": {
+          "bytes": 196269,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v31-seg3-5/candidates/045ffa61a516.json"
+        },
+        "wbv3-v31-seg3-5/candidates/9c322f93f6e9.json": {
+          "bytes": 43849,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v31-seg3-5/candidates/9c322f93f6e9.json"
+        }
+      },
+      "candidates": {
+        "045ffa61a516": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v31-seg3-5/candidates/045ffa61a516.json",
+        "9c322f93f6e9": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v31-seg3-5/candidates/9c322f93f6e9.json"
+      }
+    },
+    "wbv3-v31-seg6-8": {
+      "status": "paused",
+      "scoring_version": "workbuddy-agent-serving-v3.1",
+      "active_harness": "9921d3913c69bb64451deb16cf5630874e474419621d02a6f59d25959964a51c",
+      "versions": 20,
+      "points": 8,
+      "events": 1188,
+      "trace_turns": 482,
+      "build_summaries": [
+        {
+          "engine": "045ffa61a516",
+          "build": "3ea86ce38ba0",
+          "status": "provisional_needs_confirmation",
+          "pairs": 1,
+          "weighted_score": 1.11448017443445,
+          "scene_ratios": {
+            "W1": 1.0562986386955069,
+            "W2": 1.347661103428173,
+            "W3": 1.005270439804675,
+            "W4_cold": 1.3737476895899077,
+            "W4_hot": 1.0499134509622599,
+            "W5": 1.0095640081857051
+          },
+          "guardrail_ratios": {
+            "chunk_p95": 1.0008380195386841,
+            "g64k_decode": 1.0419265404285312,
+            "g64k_ttft": 1.1964072478775984,
+            "w4_cold_e2e": 1.0357946901765578
+          },
+          "below_floor": [],
+          "uncertain_scenes": []
+        },
+        {
+          "engine": "045ffa61a516",
+          "build": "a54c4f08b332",
+          "status": "eligible",
+          "pairs": 2,
+          "weighted_score": 1.10941899069199,
+          "scene_ratios": {
+            "W1": 1.0568008665304778,
+            "W2": 1.358167557155506,
+            "W3": 1.001553584182122,
+            "W4_cold": 1.3694662798668151,
+            "W4_hot": 1.039055779827766,
+            "W5": 0.9954764561731794
+          },
+          "guardrail_ratios": {
+            "chunk_p95": 0.9963051351673403,
+            "g64k_decode": 1.041963112082973,
+            "g64k_ttft": 1.19453753714692,
+            "w4_cold_e2e": 1.0154289936268281
+          },
+          "below_floor": [],
+          "uncertain_scenes": []
+        },
+        {
+          "engine": "fa89aab88b27",
+          "build": "293530348113",
+          "status": "provisional_needs_confirmation",
+          "pairs": 1,
+          "weighted_score": 1.160322908915906,
+          "scene_ratios": {
+            "W1": 1.054289449693001,
+            "W2": 1.5660107991872534,
+            "W3": 1.0125146434740737,
+            "W4_cold": 1.5583991485248077,
+            "W4_hot": 1.049822990539558,
+            "W5": 0.9959111902078399
+          },
+          "guardrail_ratios": {
+            "chunk_p95": 0.9920153548942191,
+            "g64k_decode": 1.0358135597310463,
+            "g64k_ttft": 1.2991008645984934,
+            "w4_cold_e2e": 1.0408705451712974
+          },
+          "below_floor": [],
+          "uncertain_scenes": []
+        },
+        {
+          "engine": "fa89aab88b27",
+          "build": "9f73ae8634eb",
+          "status": "eligible",
+          "pairs": 2,
+          "weighted_score": 1.1519652128802191,
+          "scene_ratios": {
+            "W1": 1.0546240589836884,
+            "W2": 1.5551359570771135,
+            "W3": 1.0017504221101137,
+            "W4_cold": 1.5426107203033923,
+            "W4_hot": 1.039094917462526,
+            "W5": 0.9935474674634764
+          },
+          "guardrail_ratios": {
+            "chunk_p95": 0.9880788027661114,
+            "g64k_decode": 1.0335692341664178,
+            "g64k_ttft": 1.2881388684073571,
+            "w4_cold_e2e": 1.0307530006609344
+          },
+          "below_floor": [],
+          "uncertain_scenes": []
+        },
+        {
+          "engine": "a034045c8441",
+          "build": "b7c745c95084",
+          "status": "eligible",
+          "pairs": 2,
+          "weighted_score": 1.1663720727903524,
+          "scene_ratios": {
+            "W1": 1.1928061296283048,
+            "W2": 1.5523301017781783,
+            "W3": 1.002968834736235,
+            "W4_cold": 1.5456814595912018,
+            "W4_hot": 1.0367734697724653,
+            "W5": 0.9941464574975386
+          },
+          "guardrail_ratios": {
+            "chunk_p95": 0.9951813766112019,
+            "g64k_decode": 1.1212953650974091,
+            "g64k_ttft": 1.2908505839946107,
+            "w4_cold_e2e": 1.0419823447021466
+          },
+          "below_floor": [],
+          "uncertain_scenes": []
+        }
+      ],
+      "files": {
+        "wbv3-v31-seg6-8/snapshot.json": {
+          "bytes": 635566,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v31-seg6-8/snapshot.json"
+        },
+        "wbv3-v31-seg6-8/harness.json": {
+          "bytes": 72141,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v31-seg6-8/harness.json"
+        },
+        "wbv3-v31-seg6-8/waterfall.json": {
+          "bytes": 383730,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v31-seg6-8/waterfall.json"
+        },
+        "wbv3-v31-seg6-8/context.json": {
+          "bytes": 189204,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v31-seg6-8/context.json"
+        },
+        "wbv3-v31-seg6-8/trace_summary.json": {
+          "bytes": 435022,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v31-seg6-8/trace_summary.json"
+        },
+        "wbv3-v31-seg6-8/candidates/045ffa61a516.json": {
+          "bytes": 120628,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v31-seg6-8/candidates/045ffa61a516.json"
+        },
+        "wbv3-v31-seg6-8/candidates/a034045c8441.json": {
+          "bytes": 117675,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v31-seg6-8/candidates/a034045c8441.json"
+        },
+        "wbv3-v31-seg6-8/candidates/fa89aab88b27.json": {
+          "bytes": 121271,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v31-seg6-8/candidates/fa89aab88b27.json"
+        }
+      },
+      "candidates": {
+        "045ffa61a516": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v31-seg6-8/candidates/045ffa61a516.json",
+        "a034045c8441": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v31-seg6-8/candidates/a034045c8441.json",
+        "fa89aab88b27": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v31-seg6-8/candidates/fa89aab88b27.json"
+      }
+    },
+    "wbv3-v32-seg1": {
+      "status": "failed_or_interrupted",
+      "scoring_version": "workbuddy-agent-serving-v3.2",
+      "active_harness": "be16c678a3871935f523b99962916804b6a4bbaf999f0d64076b188630a3ac91",
+      "versions": 26,
+      "points": 7,
+      "events": 818,
+      "trace_turns": 313,
+      "build_summaries": [
+        {
+          "engine": "34a82594cba3",
+          "build": "3c793daff697",
+          "status": "provisional_needs_confirmation",
+          "pairs": 1,
+          "weighted_score": 1.17581139426935,
+          "scene_ratios": {
+            "W1": 1.1916495928668929,
+            "W2": 1.5635549407883647,
+            "W3": 1.0102916907980413,
+            "W4_cold": 1.5588823370528397,
+            "W4_hot": 1.0586350053348645,
+            "W5": 0.9983918140136536
+          },
+          "guardrail_ratios": {
+            "chunk_p95": 0.9834637192470727,
+            "g64k_decode": 1.1214561556960563,
+            "g64k_ttft": 1.2981360394975643,
+            "w4_cold_e2e": 1.0352978208002777
+          },
+          "below_floor": [],
+          "uncertain_scenes": []
+        },
+        {
+          "engine": "1fc2087195ce",
+          "build": "34613c3c5618",
+          "status": "provisional_needs_confirmation",
+          "pairs": 1,
+          "weighted_score": 1.1692201043457946,
+          "scene_ratios": {
+            "W1": 1.189764579005164,
+            "W2": 1.5713091957818772,
+            "W3": 0.9991024941311937,
+            "W4_cold": 1.5589574619781548,
+            "W4_hot": 1.034869992843917,
+            "W5": 0.9982791861973934
+          },
+          "guardrail_ratios": {
+            "chunk_p95": 0.9905778372968161,
+            "g64k_decode": 1.118740031711813,
+            "g64k_ttft": 1.299358838786113,
+            "w4_cold_e2e": 1.0270584354763876
+          },
+          "below_floor": [],
+          "uncertain_scenes": []
+        },
+        {
+          "engine": "34a82594cba3",
+          "build": "a95b40824976",
+          "status": "eligible",
+          "pairs": 2,
+          "weighted_score": 1.165341344803155,
+          "scene_ratios": {
+            "W1": 1.1927733711153068,
+            "W2": 1.5503024692900436,
+            "W3": 1.001777903944621,
+            "W4_cold": 1.5401081027332715,
+            "W4_hot": 1.0290733884299081,
+            "W5": 1.0004882736072607
+          },
+          "guardrail_ratios": {
+            "chunk_p95": 0.9918054552197678,
+            "g64k_decode": 1.1243661578020743,
+            "g64k_ttft": 1.2908796120532278,
+            "w4_cold_e2e": 1.0327140321156103
+          },
+          "below_floor": [],
+          "uncertain_scenes": []
+        },
+        {
+          "engine": "639af10f137e",
+          "build": "b25ce878827a",
+          "status": "provisional_needs_confirmation",
+          "pairs": 1,
+          "weighted_score": 1.174464342612115,
+          "scene_ratios": {
+            "W1": 1.1967562030569985,
+            "W2": 1.5746628969671879,
+            "W3": 1.0186993588800837,
+            "W4_cold": 1.5589512142750133,
+            "W4_hot": 1.0196325911930433,
+            "W5": 1.0029768844098532
+          },
+          "guardrail_ratios": {
+            "chunk_p95": 0.9867236025042155,
+            "g64k_decode": 1.126808928245445,
+            "g64k_ttft": 1.3898241646803742,
+            "w4_cold_e2e": 1.0544079615562088
+          },
+          "below_floor": [],
+          "uncertain_scenes": []
+        },
+        {
+          "engine": "639af10f137e",
+          "build": "ed789be9846c",
+          "status": "eligible",
+          "pairs": 2,
+          "weighted_score": 1.1710113903579258,
+          "scene_ratios": {
+            "W1": 1.1965053494422069,
+            "W2": 1.5606911196569884,
+            "W3": 1.0093532013734012,
+            "W4_cold": 1.5457785304778922,
+            "W4_hot": 1.0387982967381213,
+            "W5": 0.9989591393696564
+          },
+          "guardrail_ratios": {
+            "chunk_p95": 0.993590300599217,
+            "g64k_decode": 1.1269875073387392,
+            "g64k_ttft": 1.385025782075735,
+            "w4_cold_e2e": 1.045842207072393
+          },
+          "below_floor": [],
+          "uncertain_scenes": []
+        }
+      ],
+      "files": {
+        "wbv3-v32-seg1/snapshot.json": {
+          "bytes": 460716,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v32-seg1/snapshot.json"
+        },
+        "wbv3-v32-seg1/harness.json": {
+          "bytes": 111821,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v32-seg1/harness.json"
+        },
+        "wbv3-v32-seg1/waterfall.json": {
+          "bytes": 251431,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v32-seg1/waterfall.json"
+        },
+        "wbv3-v32-seg1/context.json": {
+          "bytes": 123858,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v32-seg1/context.json"
+        },
+        "wbv3-v32-seg1/trace_summary.json": {
+          "bytes": 282601,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v32-seg1/trace_summary.json"
+        },
+        "wbv3-v32-seg1/candidates/1fc2087195ce.json": {
+          "bytes": 104856,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v32-seg1/candidates/1fc2087195ce.json"
+        },
+        "wbv3-v32-seg1/candidates/34a82594cba3.json": {
+          "bytes": 129501,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v32-seg1/candidates/34a82594cba3.json"
+        },
+        "wbv3-v32-seg1/candidates/639af10f137e.json": {
+          "bytes": 121485,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v32-seg1/candidates/639af10f137e.json"
+        }
+      },
+      "candidates": {
+        "1fc2087195ce": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v32-seg1/candidates/1fc2087195ce.json",
+        "34a82594cba3": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v32-seg1/candidates/34a82594cba3.json",
+        "639af10f137e": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v32-seg1/candidates/639af10f137e.json"
+      }
+    },
+    "wbv3-v32-seg2": {
+      "status": "paused",
+      "scoring_version": "workbuddy-agent-serving-v3.2",
+      "active_harness": "ae81b8fe4c9f15eeff8b1d598bb3ae8ca9462744a18fe6b93e36f5d1c6d46bc5",
+      "versions": 29,
+      "points": 3,
+      "events": 304,
+      "trace_turns": 95,
+      "build_summaries": [
+        {
+          "engine": "1439e1012aed",
+          "build": "986ff161d3b0",
+          "status": "eligible",
+          "pairs": 2,
+          "weighted_score": 1.1724070432546754,
+          "scene_ratios": {
+            "W1": 1.200419278227505,
+            "W2": 1.5612793894514048,
+            "W3": 1.0104460847279795,
+            "W4_cold": 1.5625666332560502,
+            "W4_hot": 1.0371035579322092,
+            "W5": 0.9947826652334044
+          },
+          "guardrail_ratios": {
+            "chunk_p95": 0.992777489273357,
+            "g64k_decode": 1.3055186073903615,
+            "g64k_ttft": 1.387242220027841,
+            "w4_cold_e2e": 1.047774772737485
+          },
+          "below_floor": [],
+          "uncertain_scenes": []
+        },
+        {
+          "engine": "7317c8528ec1",
+          "build": "b85f6ac93974",
+          "status": "provisional_needs_confirmation",
+          "pairs": 1,
+          "weighted_score": 1.1784963385950782,
+          "scene_ratios": {
+            "W1": 1.196513932669533,
+            "W2": 1.579511152449645,
+            "W3": 1.0222977197252396,
+            "W4_cold": 1.5752002708158594,
+            "W4_hot": 1.043315095875802,
+            "W5": 0.988564688504456
+          },
+          "guardrail_ratios": {
+            "chunk_p95": 0.9803767329816891,
+            "g64k_decode": 1.3096875728956316,
+            "g64k_ttft": 1.390545923956228,
+            "w4_cold_e2e": 1.0500183001908714
+          },
+          "below_floor": [],
+          "uncertain_scenes": []
+        }
+      ],
+      "files": {
+        "wbv3-v32-seg2/snapshot.json": {
+          "bytes": 173495,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v32-seg2/snapshot.json"
+        },
+        "wbv3-v32-seg2/harness.json": {
+          "bytes": 72661,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v32-seg2/harness.json"
+        },
+        "wbv3-v32-seg2/waterfall.json": {
+          "bytes": 73900,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v32-seg2/waterfall.json"
+        },
+        "wbv3-v32-seg2/context.json": {
+          "bytes": 36393,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v32-seg2/context.json"
+        },
+        "wbv3-v32-seg2/trace_summary.json": {
+          "bytes": 87753,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v32-seg2/trace_summary.json"
+        },
+        "wbv3-v32-seg2/candidates/1439e1012aed.json": {
+          "bytes": 110308,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v32-seg2/candidates/1439e1012aed.json"
+        },
+        "wbv3-v32-seg2/candidates/7317c8528ec1.json": {
+          "bytes": 97198,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v32-seg2/candidates/7317c8528ec1.json"
+        }
+      },
+      "candidates": {
+        "1439e1012aed": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v32-seg2/candidates/1439e1012aed.json",
+        "7317c8528ec1": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v32-seg2/candidates/7317c8528ec1.json"
+      }
+    },
+    "wbv3-v32-seg3": {
+      "status": "incomplete",
+      "scoring_version": "workbuddy-agent-serving-v3.2",
+      "active_harness": "ae81b8fe4c9f15eeff8b1d598bb3ae8ca9462744a18fe6b93e36f5d1c6d46bc5",
+      "versions": 31,
+      "points": 1,
+      "events": 234,
+      "trace_turns": 66,
+      "build_summaries": [
+        {
+          "engine": "02f112aab7bf",
+          "build": "c88c1c05a5a9",
+          "status": "provisional_needs_confirmation",
+          "pairs": 1,
+          "weighted_score": 1.1919765109943672,
+          "scene_ratios": {
+            "W1": 1.1861526580257442,
+            "W2": 1.5750185468147595,
+            "W3": 1.0365733039265888,
+            "W4_cold": 1.5609250712839091,
+            "W4_hot": 1.068442256917541,
+            "W5": 1.0237739631500586
+          },
+          "guardrail_ratios": {
+            "chunk_p95": 1.005767033630984,
+            "g64k_decode": 1.3961810373180743,
+            "g64k_ttft": 1.3882993841541915,
+            "w4_cold_e2e": 1.0766054444327775
+          },
+          "below_floor": [],
+          "uncertain_scenes": []
+        }
+      ],
+      "files": {
+        "wbv3-v32-seg3/snapshot.json": {
+          "bytes": 117375,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v32-seg3/snapshot.json"
+        },
+        "wbv3-v32-seg3/harness.json": {
+          "bytes": 72662,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v32-seg3/harness.json"
+        },
+        "wbv3-v32-seg3/waterfall.json": {
+          "bytes": 50109,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v32-seg3/waterfall.json"
+        },
+        "wbv3-v32-seg3/context.json": {
+          "bytes": 24798,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v32-seg3/context.json"
+        },
+        "wbv3-v32-seg3/trace_summary.json": {
+          "bytes": 63530,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v32-seg3/trace_summary.json"
+        },
+        "wbv3-v32-seg3/candidates/02f112aab7bf.json": {
+          "bytes": 97328,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v32-seg3/candidates/02f112aab7bf.json"
+        }
+      },
+      "candidates": {
+        "02f112aab7bf": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v32-seg3/candidates/02f112aab7bf.json"
+      }
+    },
+    "wbv3-v32-live": {
+      "status": "no_terminal_receipt",
+      "scoring_version": "workbuddy-agent-serving-v3.2",
+      "active_harness": "78ed649f3cbfadeeb82656e9703b1447de3b3ad4bb9570485c25689dd2b2f63f",
+      "versions": 32,
+      "points": 2,
+      "events": 290,
+      "trace_turns": 87,
+      "build_summaries": [
+        {
+          "engine": "02f112aab7bf",
+          "build": "c36ac773740c",
+          "status": "eligible",
+          "pairs": 2,
+          "weighted_score": 1.1905625202903147,
+          "scene_ratios": {
+            "W1": 1.1886014675978658,
+            "W2": 1.5502182947753917,
+            "W3": 1.0446507422580842,
+            "W4_cold": 1.5336255383779396,
+            "W4_hot": 1.0880880602399103,
+            "W5": 1.0184666894243792
+          },
+          "guardrail_ratios": {
+            "chunk_p95": 1.0137282996186479,
+            "g64k_decode": 1.3949804857680292,
+            "g64k_ttft": 1.3844035352817183,
+            "w4_cold_e2e": 1.0454366237076078
+          },
+          "below_floor": [],
+          "uncertain_scenes": []
+        }
+      ],
+      "files": {
+        "wbv3-v32-live/snapshot.json": {
+          "bytes": 156310,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v32-live/snapshot.json"
+        },
+        "wbv3-v32-live/harness.json": {
+          "bytes": 100210,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v32-live/harness.json"
+        },
+        "wbv3-v32-live/waterfall.json": {
+          "bytes": 68784,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v32-live/waterfall.json"
+        },
+        "wbv3-v32-live/context.json": {
+          "bytes": 33170,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v32-live/context.json"
+        },
+        "wbv3-v32-live/trace_summary.json": {
+          "bytes": 86113,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v32-live/trace_summary.json"
+        },
+        "wbv3-v32-live/candidates/02f112aab7bf.json": {
+          "bytes": 109527,
+          "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v32-live/candidates/02f112aab7bf.json"
+        }
+      },
+      "candidates": {
+        "02f112aab7bf": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/wbv3-v32-live/candidates/02f112aab7bf.json"
+      }
+    }
+  },
+  "all_lineage": {
+    "runs": [
+      "wbv3-seg1-2-v3",
+      "wbv3-v31-seg3-5",
+      "wbv3-v31-seg6-8",
+      "wbv3-v32-seg1",
+      "wbv3-v32-seg2",
+      "wbv3-v32-seg3",
+      "wbv3-v32-live"
+    ],
+    "versions": 32,
+    "points": 33,
+    "transitions": [
+      {
+        "effective_ms": null,
+        "from_confirmation_policy": "legacy-independent-cold-v1",
+        "from_run": "wbv3-seg1-2-v3",
+        "from_scoring": "workbuddy-agent-serving-v3",
+        "id": "transition/1",
+        "index": 6.5,
+        "input_tokens": 97903604.0,
+        "kind": "protocol_switch",
+        "label": "v3 → v3.1",
+        "ledger_rmb": 0.0,
+        "node_ms": 16587441.0,
+        "output_tokens": 366038.0,
+        "to_confirmation_policy": "legacy-independent-cold-v1",
+        "to_run": "wbv3-v31-seg3-5",
+        "to_scoring": "workbuddy-agent-serving-v3.1",
+        "wall_ms": 23745833.0
+      },
+      {
+        "effective_ms": null,
+        "from_confirmation_policy": "legacy-independent-cold-v1",
+        "from_run": "wbv3-v31-seg3-5",
+        "from_scoring": "workbuddy-agent-serving-v3.1",
+        "id": "transition/2",
+        "index": 12.5,
+        "input_tokens": 187295624.0,
+        "kind": "run_handoff",
+        "label": "Resume: wbv3-v31-seg6-8",
+        "ledger_rmb": 0.0,
+        "node_ms": 35675053.0,
+        "output_tokens": 963496.0,
+        "to_confirmation_policy": "legacy-independent-cold-v1",
+        "to_run": "wbv3-v31-seg6-8",
+        "to_scoring": "workbuddy-agent-serving-v3.1",
+        "wall_ms": 51140672.0
+      },
+      {
+        "effective_ms": null,
+        "from_confirmation_policy": "legacy-independent-cold-v1",
+        "from_run": "wbv3-v31-seg6-8",
+        "from_scoring": "workbuddy-agent-serving-v3.1",
+        "id": "transition/3",
+        "index": 20.5,
+        "input_tokens": 275095108.0,
+        "kind": "protocol_switch",
+        "label": "v3.1 → v3.2 · legacy-cold-v1 → layered-cert-v1",
+        "ledger_rmb": 0.0,
+        "node_ms": 61438619.0,
+        "output_tokens": 1415883.0,
+        "to_confirmation_policy": "certified-overlay-final-sampling-v1",
+        "to_run": "wbv3-v32-seg1",
+        "to_scoring": "workbuddy-agent-serving-v3.2",
+        "wall_ms": 82343771.0
+      },
+      {
+        "effective_ms": null,
+        "from_confirmation_policy": "certified-overlay-final-sampling-v1",
+        "from_run": "wbv3-v32-seg1",
+        "from_scoring": "workbuddy-agent-serving-v3.2",
+        "id": "transition/4",
+        "index": 27.5,
+        "input_tokens": 327803751.0,
+        "kind": "run_handoff",
+        "label": "Resume: wbv3-v32-seg2",
+        "ledger_rmb": 0.0,
+        "node_ms": 81502076.0,
+        "output_tokens": 1803096.0,
+        "to_confirmation_policy": "certified-overlay-final-sampling-v1",
+        "to_run": "wbv3-v32-seg2",
+        "to_scoring": "workbuddy-agent-serving-v3.2",
+        "wall_ms": 105937052.0
+      },
+      {
+        "effective_ms": null,
+        "from_confirmation_policy": "certified-overlay-final-sampling-v1",
+        "from_run": "wbv3-v32-seg2",
+        "from_scoring": "workbuddy-agent-serving-v3.2",
+        "id": "transition/5",
+        "index": 30.5,
+        "input_tokens": 342025846.0,
+        "kind": "run_handoff",
+        "label": "Resume: wbv3-v32-seg3",
+        "ledger_rmb": 0.0,
+        "node_ms": 88988596.0,
+        "output_tokens": 1877959.0,
+        "to_confirmation_policy": "certified-overlay-final-sampling-v1",
+        "to_run": "wbv3-v32-seg3",
+        "to_scoring": "workbuddy-agent-serving-v3.2",
+        "wall_ms": 114092224.0
+      },
+      {
+        "effective_ms": null,
+        "from_confirmation_policy": "certified-overlay-final-sampling-v1",
+        "from_run": "wbv3-v32-seg3",
+        "from_scoring": "workbuddy-agent-serving-v3.2",
+        "id": "transition/6",
+        "index": 31.5,
+        "input_tokens": 350303972.0,
+        "kind": "run_handoff",
+        "label": "Resume: wbv3-v32-live",
+        "ledger_rmb": 0.0,
+        "node_ms": 91593867.0,
+        "output_tokens": 1941322.0,
+        "to_confirmation_policy": "certified-overlay-final-sampling-v1",
+        "to_run": "wbv3-v32-live",
+        "to_scoring": "workbuddy-agent-serving-v3.2",
+        "wall_ms": 117278443.0
+      }
+    ],
+    "resources": {
+      "cache_hit_tokens": 358401536,
+      "cache_miss_tokens": 2224677,
+      "fee_idle": 16.846619,
+      "fee_peak": 33.693239,
+      "input_tokens": 360626213,
+      "model_records": 2025,
+      "node_ms": 95886454,
+      "output_tokens": 1998618,
+      "reasoning_tokens": 1532964,
+      "requests": 2024,
+      "reserved_node_ms": 7500000,
+      "settled_node_ms": 93786454,
+      "unresolved_requests": 1,
+      "wall_ms": 121401766
+    },
+    "bytes": 461881,
+    "raw_url": "https://raw.githubusercontent.com/Nana1mi/EvolveEngine/observatory-snapshots/all-lineage/snapshot.json"
+  }
+}

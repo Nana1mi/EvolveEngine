@@ -1,0 +1,273 @@
+{
+  "active_harness": "287139e4fea4302c72fbe535a46a1dd7653d2072714a233b0bffb7f52087002e",
+  "diff": [
+    {
+      "added_lines": 73,
+      "diff": "--- a/memory/NOTES.md\n+++ b/memory/NOTES.md\n@@ -1,102 +1,86 @@\n # WorkBuddy v3.1 — Engine & Harness research notes (cumulative)\n \n Scope: pinned SGLang Engine for **Spark-X2.6-1.7B BF16** on **1× GB10 (SM121)**.\n-E0 base engine `bb6692df9207…` (no `ee_runtime.json`). Scoring protocol\n-`workbuddy-agent-serving-v3.1` (w4_cold_e2e is per-request normalized:\n-`ttft + 2047*tpot`, floor 0.98595).\n+Protocol `workbuddy-agent-serving-v3.1`; w4_cold_e2e is per-request normalized\n+(`ttft + 2047*tpot`, floor 0.98595).\n \n-## Where the score lives\n-Weights: W1 10%, W2 15%, W3 25%, W4_hot 15%, W4_cold 15%, W5 20%.\n-Decode scenes (W1/W3/W4_hot/W4_cold/W5) = 75%; W2 = 16K cold TTFT = 15%.\n-Guardrails: g64k_ttft, g64k_decode, w4_cold_e2e, chunk_p95 (≤120 ms), unfinished=0.\n+## CURRENT BEST — eligible, measured\n+**`045ffa61a5167e157cebd6999144873f25493ac8293548a8d421e48f677fd661`**\n+(parent `9c322f93` = E0 + `{\"bf16-gemm-backend\": \"gemv\"}`; + one source patch).\n+`confirm_performance` (2 pairs, independent cold build, replay verified):\n+**eligible, weighted 1.1130**, below_floor `[]`, uncertain `[]`.\n \n-## THE BINDING CONSTRAINT (segment 3, most important lesson)\n-`confirm_performance` builds the candidate **cold** and that artifact is what gets\n-measured: `cold_over_incremental = 0.9895`, i.e. **~1% slower than the\n-incremental build of the same source**. Floors are the E0/E0 noise envelope\n-(±1.0-1.2%), so a candidate must be a *genuine ≥1.5-2% improvement on every\n-scene* to clear them. Small single-scene wins are worthless: they get eaten and\n-one below-floor scene flips the verdict to `regression`.\n-Evidence: gemv (+6.4% W1, prefill path byte-identical) confirmed at\n-`below_floor=[\"W2\"]` (W2 point 0.9806 vs floor 0.98926) → status regression.\n-Also W2 is noisy across builds of the *same* engine: 1.0079 / 0.9860 / 0.9900 /\n-0.9806 in four runs. Do not chase sub-2% effects; do not trust a single pair.\n+| scene | ratio | | scene | ratio |\n+|---|---|---|---|---|\n+| W1 | 1.0597 | | W4_cold | **1.3883** |\n+| W2 | **1.3616** | | W4_hot | 1.0330 |\n+| W3 | 1.0024 | | W5 | 1.0014 |\n+guardrails: chunk_p95 0.9979, g64k_ttft 1.1999, g64k_decode 1.0409,\n+w4_cold_e2e 1.0269.\n \n-## Model / engine facts (measured)\n-- 28 layers = **7 full-attention + 21 sliding-window (window 512)**; GQA H=8,\n-  KVH=2, head_dim 256 ⇒ **2 KB KV per token per full layer**; weights ≈ 3.35 GB\n-  (incl. tied lm_head 0.62 GB). 48 SMs, L2 25 MB, DRAM ≈ 238 GB/s.\n-- Launch argv: `--dtype bfloat16 --kv-cache-dtype bfloat16 --context-length 65536\n-  --max-total-tokens 524288 --mem-fraction-static 0.75 --max-running-requests 24\n-  --stream-interval 1 --incremental-streaming-output --attention-backend\n-  flashinfer(default)`, `page_size` resolves to **1**, `chunked_prefill_size`\n-  resolves to **8192** (GB10's 119.7 GiB lands in the `<160 GiB` bucket), so a\n-  16K prompt is prefilled as 2 chunks and G64K as 8.\n-- `bf16-gemm-backend` choices: `auto` (→ CuTe-DSL on SM10x), `cutedsl`, `gemv`,\n-  `torch`. The gemv flag only changes m==1 (and m≤16-in-capture) dispatch;\n-  **m>16 falls through to `F.linear` (cuBLAS) either way**, so it cannot change\n-  prefill — the W2 delta is build/measurement variance, not mechanism.\n+Its two ingredients: `{\"bf16-gemm-backend\":\"gemv\"}` (only m==1 GEMMs change on\n+GB10; +6% W1) and `extend_attention.py` BLOCK_M=32 for sliding-window prefill\n+layers (bit-exact, +36% W2). See skills/gb10-prefill-attention.md.\n \n-## Measured candidate results\n-| engine change | W1 | W2 | W3 | W4_cold | W4_hot | W5 | verdict |\n-|---|---|---|---|---|---|---|---|\n-| gemv (9c322f93), 2-pair **confirm** | 1.0638 | **0.9806** | 1.0032 | 0.9976 | 1.0058 | 0.9985 | **regression** (W2), weighted 1.0042 |\n-| gemv, 1-pair measure (v3.1) | 1.063 | 1.008 | 1.008 | 1.017 | 1.011 | 1.006 | provisional 1.0149 |\n-| + decode-attn triton (1c59cae0) | 1.063 | 1.000 | 1.010 | 1.008 | 1.017 | 0.997 | 1.0119 provisional |\n-| NGRAM w8 b1 | 1.589 | 0.986 | 1.175 | 1.105 | 1.084 | **0.816** | W5 below floor |\n-| NGRAM w4 b1 | 1.727 | 0.985 | 1.076 | 1.042 | 1.163 | 0.811 | W5 below floor |\n-| shared-prefix decode (0d4d8b14) | 1.061 | 0.981 | 1.005 | 0.994 | 1.007 | 0.992 | regression (W2) |\n+## DECODE — settled cost model (segment 5, measured)\n+    step_ms ~= W(m) + 0.75 * lanes(@12K) + ~2\n+    W(m) = 15.2 ms at m>=2 (220 GB/s = DRAM ceiling), 18.3 ms at m==1\n+W1 18.31 / W2 20.34 / W3 23.97 / W5 34.56 / G64K 27.03 all reproduce to ~2 ms.\n+Full detail + probe recipes: **skills/gb10-decode-cost-model.md**.\n+Consequences: 75% of the score is decode; weights are at the bandwidth ceiling;\n+the KV read is fully private per lane (radix sharing buys nothing today); the\n+only big lever left is a read-the-shared-prefix-once kernel (~+13% weighted,\n+open question, see the skill).\n \n-## Decode cost structure — what segment 3 actually established\n-Isolated Triton-decode probe (`diagnostics/verify_cost.py`, per full-attn layer,\n-bs=20, kv=12288):\n-- lanes sharing the prefix slots (what radix cache really gives): **0.768 ms**\n-- identical lanes over private slots (control): **2.199 ms** (229 GB/s of KV)\n-⇒ **A/A' = 0.349: the memory system already gets ~2.9× reuse from the shared\n-pages.** A Hydragen-style \"read the prefix once\" kernel can therefore buy at most\n-~1.04-1.07× (probe estimate: W5 34.4→32.9 ms, W3 23.9→22.4 ms). **This kills the\n-biggest planned lever** — and explains why the segment-2 attempt measured 0.\n-Corroboration: scored W5 (hot prefix, tpot 34.42 ms) vs profile W5 with\n-`warm_waves: 0` and `cached_tokens_mean: 0` (35.7 ms) differ by only ~4%.\n+## PREFILL — re-measured in isolation (segment 5)\n+A full-attention layer: prefix stage 15.4 ms + causal 5.8 ms at q=8192/prefix\n+8192, i.e. 35-48 TFLOPS. A 16K cold TTFT is ~42% linear GEMM (at the 95-99 TFLOPS\n+device ceiling), ~12% full-attn prefill attention, ~13% elementwise, rest window\n+layers/overhead. **The old \"61% prefill attention\" nsys share was inflated.**\n+BM=128 does not fit (114688 B > 101376 B CTA smem); BN=32 and w16 are slower.\n+=> prefill is now a ~1% lever; do not spend a segment on it.\n \n-W5 profile (`develop_profile`, warm_waves 0): steady 20 lanes × 28.4 tok/s,\n-tpot 40.1 ms, chunk_p95 37.6 ms, ttft 12.77 s. Kernel-time shares of the capture:\n-`_fwd_kernel` (Triton attendance) **65%**, nvjet/cutlass GEMMs **26%**,\n-elementwise/norm/rope ~10%. (nsys totals are inflated ~2× by overlap/graphs —\n-use shares only.) 4144 `_fwd_kernel` calls = 28 layers × 148 forwards.\n+## Dead ends (measured — do not re-spend)\n+- `num-continuous-decode-steps: 2`: **no-op** (screen W1 1.0675 / W3 1.0062 /\n+  W5 1.0023 / weighted 1.1124 vs 1.0714 / 1.0052 / 1.0037 / 1.1106). Rules out\n+  per-step scheduler Python as the residual cost.\n+- Faster decode attention kernels, shared-prefix/Hydragen **as previously\n+  implemented** (0d4d8b14: passed quality, measured ~0), flashinfer attention\n+  (quality violation), NGRAM speculative decoding (W5 0.81x), BLOCK_N=32\n+  prefill, num_warps 4/16 prefill, clamping the extend-kernel prefix loop,\n+  cuda-graph-bs-decode including 20 (no change).\n+- Sub-1% single-scene wins: dominated by build noise.\n \n-Linear-layer bandwidth probe (`diagnostics/gemm_probe.py`): only `lm_head`\n-(152064×2048 = 623 MB, the one matrix bigger than L2) gives usable DRAM numbers —\n-**179 GB/s at m=1, 230 GB/s at m=8..32** (i.e. the batched GEMM is already at the\n-ceiling). Smaller shapes are L2-resident in a loop and read 350-1400 \"GB/s\", so\n-they cannot be judged this way. m=1 in-tree `hopper_bf16_gemv` beats cuBLAS by\n-1.5-1.9× on those L2-resident shapes (that is the mechanism behind W1's +6.4%).\n+## Harness / measurement lessons\n+- `develop_screen` (~6 min) is the cheapest read of W1/W3/W5; **W4_hot reads\n+  0.88-0.94 on every engine** (1-wave artifact) — never judge it from a screen.\n+  The screen still reports `estimated_scene_ratios`, so compare candidate vs\n+  candidate on the same day, not vs the frozen E0.\n+- Get the resolved server argv free from a `develop_build` receipt\n+  (`runtime.argv`). Current: `--attention-backend triton`,\n+  `--max-running-requests 24`, `--mem-fraction-static 0.75`,\n+  `--max-total-tokens 524288`, `--stream-interval 1`,\n+  `--incremental-streaming-output`, chunked-prefill 8192, page_size 1.\n+- Diagnostics are the cheapest GPU tool (5-15 s): rewrite the engine module with\n+  a patched source string and time the real entry point; `torch.equal` against\n+  the stock module predicts the quality gate. Two failures this segment were my\n+  own bugs (cuBLAS shape mismatch; trusting a bs=8 decode probe that reported\n+  5 TB/s) — always cross-check a probe against bytes/236 GB/s.\n+- Profiles: `develop_profile` nsys per-kernel durations are unusable for small\n+  kernels (20 us rmsnorm reports 88 us). Call counts are exact.\n \n-## Speculative decoding (NGRAM) — settled\n-- Weight-free, quality-clean, huge at low occupancy (W1 1.59-1.73×, W3 1.18×,\n-  W4_hot 1.08×, W4_cold 1.11×), fatal at 20 lanes (W5 0.82×).\n-- **The verify attention is NOT the cause**: flashinfer paged prefill with\n-  qo_len=8/req costs the same as q=1 decode at bs=8 (×1.04) and bs=20 (×1.00).\n-  So the step-time blow-up (+5.3 ms @1 lane, +17.8 ms @8, +52 ms @20) is\n-  **host-side**: per-request FULL_MASK assembly (one `torch.ones` + cat per\n-  lane), `ngram_corpus.synchronize()`, the blocking `prev_token_ids.cpu()`\n-  readback, and `TargetVerify.prepare`/`accept_draft_tree` Python work.\n-- Occupancy-gating the drafting is still **not viable**: with a speculative\n-  algorithm the decode CUDA graph is captured at\n-  `decode_num_tokens_per_req()` = draft_token_num, so a plain 1-token decode\n-  round cannot replay it and goes eager (>1% loss, W5 under its floor anyway).\n-  A gate would need a second (plain-width) decode graph capture.\n-\n-## Anti-goals (measured, do not repeat)\n-- Faster decode attention kernels: no headroom (see probe above).\n-- Attention-backend swaps on top of the default: quality violation (decode_tv,\n-  numeric_32). `decode-attention-backend: triton` alone also flips prefill.\n-- Shared-prefix KV reuse: hardware already does it (ceiling ≈1.05×).\n-- Sub-2% single-scene wins: eaten by the cold-build penalty / W2 noise.\n+## Next steps, in priority order\n+1. **Read-the-shared-prefix-once decode** (the only >5% lever left). Start by\n+   reading `engine_diff 0d4d8b14 9c322f93` to see why the last attempt measured\n+   zero. Design in skills/gb10-decode-cost-model.md.\n+2. Instrument one real 20-lane decode step end-to-end (server-side\n+   torch.profiler through `--enable-profile`, or an in-container offline engine)\n+   to close the last ~2-4 ms of unattributed step time.\n+3. m==1 weight stream: 186 GB/s vs 220 at m>=2. Worth +1.7% weighted (W1 only);\n+   needs a better GEMV than `hopper_bf16_gemv`.\n \n ## Tooling costs (one GPU worker, jobs serialized)\n-build ~3 min (incremental) / 25-40 min (independent cold) · quality ~4.5 min ·\n-screen ~6 min · measure ~17 min · **confirm ~2-2.5 h** · profile ~7 min\n-(hard observation limit ~361 s → one scene, warm_waves 0) · diagnostic 15-30 s.\n-`develop_build` prints the resolved argv — the free way to read the real config.\n-`artifact_query {view:\"kernels\", identity:<sqlite sha256 from artifact_query view=\"list\">, limit:≤20}`.\n+build cold ~28 min / config-only 2 s · quality ~4.3 min · screen ~6 min ·\n+measure (screen_mode) ~6-17 min · confirm ~35 min when the engine already has an\n+independent cold build (2 h+ when it does not) · profile ~7 min per scene with\n+`warm_waves: 0` · diagnostic 5-15 s.\n",
+      "path": "memory/NOTES.md",
+      "removed_lines": 89,
+      "status": "modified",
+      "truncated": false
+    },
+    {
+      "added_lines": 50,
+      "diff": "--- a/prompts/START_HERE.md\n+++ b/prompts/START_HERE.md\n@@ -1,45 +1,55 @@\n-# START HERE (state at end of segment 3, protocol v3.1)\n+# START HERE (state at end of segment 5, protocol v3.1)\n \n-## Situation\n-No eligible improvement yet. `facts.best_eligible` is null.\n-- **E0** `bb6692df9207…` (no `ee_runtime.json`) is the reference and is the only\n-  safely qualified build (weighted 1.0000).\n-- **`9c322f93f6e9…` = E0 + `{\"bf16-gemm-backend\": \"gemv\"}`**: quality valid,\n-  `confirm_performance` (2 pairs, cold build, replay verified) →\n-  **status `regression`, below_floor `[\"W2\"]`**, weighted 1.0042\n-  (W1 1.0638 | W2 0.9806 | W3 1.0032 | W4_cold 0.9976 | W4_hot 1.0058 | W5 0.9985).\n-  Its +6.4% W1 is real and reproducible, but m>16 dispatch is byte-identical to\n-  E0, so W2's 1.9% deficit is build/measurement variance — and one below-floor\n-  scene is enough to make the candidate non-eligible.\n-- `develop_screen`/`develop_measure` provisional numbers for the same engine\n-  (1.0149 / 1.0119 for a triton-decode variant) do NOT survive the cold-build\n-  confirm tier. Plan for the ~1% cold-build penalty.\n+## Situation: unchanged best — an eligible, measured build exists\n+`facts` / `finish_exploration` target:\n+**`045ffa61a5167e157cebd6999144873f25493ac8293548a8d421e48f677fd661`**\n+= `9c322f93` (E0 + gemv) + one source patch in\n+`python/sglang/kernels/ops/attention/extend_attention.py`.\n+`confirm_performance` (2 pairs, cold build, replay verified): **eligible,\n+weighted 1.1130**, below_floor `[]`, uncertain `[]`.\n+W1 1.060 | **W2 1.362** | W3 1.002 | **W4_cold 1.388** | W4_hot 1.033 | W5 1.001\n+guardrails: chunk_p95 0.998, g64k_ttft 1.200, g64k_decode 1.041, w4_cold_e2e 1.027.\n+Patch: BLOCK_M=32 (was 64) for sliding-window prefill layers on sm12/head_dim 256\n+(bit-exact; full-attention layers keep 64).\n \n-## Read before spending GPU\n-memory/NOTES.md (full log + the v3.1 floor/cold-build arithmetic) and\n-skills/gb10-decode-bandwidth-analysis.md (what is already at the hardware\n-ceiling). Three attractive directions were **measured dead** in segment 3:\n-shared-prefix KV reuse (hardware already dedupes shared pages: 0.349×),\n-decode-attention kernel swaps, and using the verify attention as the excuse for\n-NGRAM's 20-lane collapse (it is host-side, and drafting cannot be batch-gated\n-because the decode CUDA graph is captured at verify width).\n+Segment 5 spent its GPU budget re-measuring the cost model. Nothing beat the\n+current best, but two previously believed numbers were wrong and are now fixed:\n \n-## The bar a candidate must clear\n-Genuine ≥1.5-2% on **all six** scenes (floors: W1 .99005, W2 .98926, W3 .98694,\n-W4_hot .98466, W4_cold .99005, W5 .99005) plus g64k_ttft/g64k_decode/w4_cold_e2e\n-guardrails and chunk_p95 ≤ 120 ms. Anything narrower is noise-dominated.\n+## The corrected picture (trust this over segment-4 notes)\n+- **Decode = 75% of the score and it is memory bound**: step ≈ 15.2 ms of weight\n+  streaming (220 GB/s = DRAM ceiling, verified at m=8/16/24) + 0.75 ms per active\n+  lane at 12K context + ~2 ms. Reproduces W1/W2/W3/W5/G64K to ~2 ms.\n+  `skills/gb10-decode-cost-model.md` has the table, the probes and the gotchas.\n+- **Prefill attention is only ~12% of a 16K TTFT**, not 61%: the old 53 ms\n+  per-layer figure was an inflated nsys duration; the isolated kernel is 25.5 ms\n+  and already runs at 35-48 TFLOPS. 42% of the TTFT is linear GEMM at the device\n+  ceiling. `skills/gb10-prefill-attention.md` now leads with the isolated table.\n+- **Radix-shared prefixes buy nothing in decode today** (a no-cache profile and a\n+  9003-cached run have the same tpot), and `num-continuous-decode-steps: 2` is a\n+  measured no-op. So the residual cost is not host/scheduler Python.\n \n-## Open (unexplored) ground with that much upside\n-1. **Prefill efficiency** (W2 15% + G64K guardrails): isolate the in-situ GEMM\n-   vs attention split of a 16K prefill first (a prefill-only profile, e.g. a\n-   synthetic scene or a `warm_waves: 0` W2 capture), then attack whichever half\n-   is not at its ceiling. `chunked_prefill_size` resolves to 8192 → a 16K prompt\n-   pays 2 weight sweeps; 16384 or -1 is an untested, zero-risk knob.\n-2. **Host-side decode overhead**: W5 runs 28.4 tok/s/lane with a 35 ms step whose\n-   GPU work is ~24 ms — check whether the scheduler path leaves the GPU idle\n-   (decode_concurrency_curves + a `chunk_p95` vs `tpot` gap).\n-3. Only then consider kernel work.\n+## What is left, in priority order\n+1. **Read-the-shared-prefix-once decode** — the only >5% lever. Worth ~1.46x on\n+   W5, ~1.29x on W3, ~1.2x on W4_hot (≈ +13% weighted). Isolated ceiling proven:\n+   7 full layers over one physical copy cost 2.70 ms vs 14.93 ms private at\n+   bs=20/kv=12288. First read `engine_diff 0d4d8b14 9c322f93` — that attempt\n+   passed quality and measured ~0, so find out why before rebuilding it.\n+   Design sketch + blockers (CUDA-graph capture of a data-dependent prefix\n+   length, merge numerics) are in skills/gb10-decode-cost-model.md.\n+2. Instrument one real 20-lane decode step end to end (server-side\n+   torch.profiler or an in-container offline engine) to close the last 2-4 ms of\n+   unattributed step time and to confirm the KV is read per lane.\n+3. m==1 weight stream: 186 GB/s vs 220 at m>=2, worth +1.7% weighted (W1 only).\n \n-## Housekeeping\n-`diagnostics/verify_cost.py` and `diagnostics/gemm_probe.py` are ready to rerun\n-against any built engine (`diagnostic_submit`, 15-30 s, non-scoring).\n+## Rules that keep you out of trouble\n+- A config-only child candidate rebuilds in 2 s (`component_source_only`) but\n+  earning `eligible` needs an *independent cold build*. Confirming `045ffa61`\n+  again is ~35 min; a fresh source-patched engine adds a ~28 min cold build\n+  inside `confirm_performance`.\n+- Bit-exactness (`torch.equal` vs the stock kernel in a diagnostic) reliably\n+  predicts a quality pass. Attention-numerics changes do not: they trip\n+  `decode_tv` + `numeric_32`.\n+- `develop_screen`'s W4_hot reads ~0.88-0.94 on *every* engine (1-wave artifact).\n+  Never judge W4_hot from a screen; use it only for W1/W3/W5.\n+- Every isolated probe must be cross-checked against bytes/236 GB/s: a bs=8\n+  decode probe reported 5 TB/s (nonsense) and cost a diagnostic round trip.\n",
+      "path": "prompts/START_HERE.md",
+      "removed_lines": 40,
+      "status": "modified",
+      "truncated": false
+    },
+    {
+      "added_lines": 6,
+      "diff": "--- a/skills/gb10-decode-bandwidth-analysis.md\n+++ b/skills/gb10-decode-bandwidth-analysis.md\n@@ -1,10 +1,12 @@\n ---\n name: gb10-decode-bandwidth-analysis\n description: >\n-  Measured cost structure of this engine on GB10: per-scene traffic and achieved\n-  bandwidth, the isolated per-layer attention / GEMM numbers, what is already at\n-  the hardware ceiling, and the three big levers that this analysis has already\n-  ruled out (decode attention kernels, shared-prefix KV reuse, verify attention).\n+  Segment-3 vintage decode bandwidth analysis, superseded by\n+  skills/gb10-decode-cost-model.md (which has the verified per-step budget:\n+  15.2 ms of weight streaming at the 220 GB/s ceiling + 0.75 ms per active lane\n+  at 12K context). Keep for the DRAM/L2 constants and the earlier per-layer\n+  probes; its \"shared-prefix KV reuse is already done by the hardware\" verdict is\n+  WRONG (see gb10-decode-cost-model.md).\n ---\n \n # Decode cost structure (GB10, Spark-X2.6-1.7B BF16)\n",
+      "path": "skills/gb10-decode-bandwidth-analysis.md",
+      "removed_lines": 4,
+      "status": "modified",
+      "truncated": false
+    },
+    {
+      "added_lines": 79,
+      "diff": "--- a/skills/gb10-decode-cost-model.md\n+++ b/skills/gb10-decode-cost-model.md\n@@ -0,0 +1,79 @@\n+---\n+name: gb10-decode-cost-model\n+description: >\n+  Measured, self-consistent per-step budget for this engine's decode on GB10 —\n+  weights 15.2 ms (220 GB/s DRAM ceiling) + 0.75 ms per active lane at 12K\n+  context + ~2 ms — with the isolated numbers behind each term, the two levers\n+  it rules out (weight bandwidth at bs>=2, scheduler overhead), and the one\n+  open question that would be worth 10-15% weighted.\n+---\n+\n+# Decode step budget (GB10, Spark-X2.6-1.7B BF16, 28 layers = 7 full + 21 SWA-512)\n+\n+## The model (segment 5, measured end to end)\n+    step_ms  ~=  W(m)  +  0.75 * lanes(@12K ctx)  +  ~2 (window layers + elementwise + sampler)\n+    W(m) = weight stream over 3.35 GB (incl. tied lm_head 623 MB)\n+         = 15.2 ms at m >= 2   (cuBLAS/engine both hit 220 GB/s = DRAM ceiling)\n+         = 18.3 ms at m == 1   (gemv path; 186 GB/s, cuBLAS would be 19.3)\n+\n+checks (screen 189bfbca / scored 045ffa61):\n+| scene | lanes | ctx | measured tpot | model |\n+|---|---|---|---|---|\n+| W1  | 1  | ~1.5K | 18.31 | 18.3 + 0.1 + 0 | ✓ |\n+| W2  | 1  | 16K   | 20.34 | 18.3 + 1.5 + 0.5 | ✓ |\n+| W3  | 8  | 12K   | 23.97 | 15.2 + 6.0 + 1.5 + 1.2 | ✓ |\n+| W5  | 20 | 12-14K| 34.56 | 15.2 + 15.0 + 1.9 + 1.5 | ✓ |\n+| G64K| 1  | 64K   | 27.03 | 18.3 + 8.7(105 GB/s, 16 CTAs) | ✓ |\n+\n+## Isolated numbers (diagnostics/probe_decode_split.py, probe_decode_cold.py)\n+- **Weights**, one pass over the real layer matrices at the 220 GB/s ceiling:\n+  m=1 172.9 GB/s, m=2 224, m=8 220, m=16 221, m=24 221.  => no headroom at bs>=2;\n+  only m==1 is off the ceiling (17-22%) and that is only worth +1.7% weighted (W1).\n+- **Decode attention**, 7 distinct layer buffers (like a real step), kv=12288:\n+  fully shared 7 layers 2.70 ms | 75% shared 5.59 ms | private 14.93 ms\n+  (236 GB/s = ceiling for the private case). Per SWA(512) layer at bs=20: 0.055 ms\n+  (21 layers = 1.2 ms, 1.9 ms cold-L2).\n+- **Radix sharing does NOT speed decode up.** A profile run with\n+  `cached_tokens_mean: 0` had the same tpot (35.7) as the scored run with 9003\n+  cached tokens (34.5). So the ~16 ms of KV time at bs=20 is paid in full even\n+  when 20 lanes share 9K tokens of physical pages.\n+- `num-continuous-decode-steps: 2` is a **measured no-op**: screen W1 1.0675 /\n+  W3 1.0062 / W5 1.0023 / weighted 1.1124 vs the plain engine's 1.0714 / 1.0052 /\n+  1.0037 / 1.1106. So the residual cost is not per-step scheduler Python. Dead end.\n+- The per-layer working set for the 7 full layers is ~25 MB at 12K, i.e. exactly\n+  L2 size: cyclical access at the cache size gives ~0 hit rate, which is the best\n+  explanation for why radix-shared pages are re-read from DRAM per lane.\n+\n+## What this rules out\n+1. Weight-streaming improvements at bs>=2 (already at the DRAM ceiling).\n+2. Scheduler / host-gap theories (continuous decode steps changed nothing).\n+3. Faster decode attention kernels per se (private case is already 236 GB/s).\n+4. Sub-2% scene tweaks: swallowed by build noise (see memory/NOTES.md).\n+\n+## The one big open lever\n+A decode path that **reads the radix-shared prefix once** (Hydragen-style grouped\n+query attention) is worth ~11 ms of W5's 34.5 (1.46x), ~5.5 ms of W3's 24.0\n+(1.29x) and ~4 ms of W4_hot -> roughly +13% weighted. The isolated ceiling is\n+proven: 7 full layers over one physical copy = 2.70 ms vs 14.93 ms private.\n+A previous attempt (engine 0d4d8b14, `spark_shared_prefix_decode.py`) passed\n+quality but measured ~0 on every scene - read that diff before retrying.\n+Feasible shape with existing kernels:\n+  phase A: `extend_attention_fwd(q[bs,H,D], k[:0], v[:0], o, kbuf, vbuf,\n+           qo_indptr=[0,bs], kv_indptr=[0,L], shared_indices, is_causal=False)`\n+           -> reads the shared prefix once per 64-row q tile, emits o + lse;\n+  phase B: normal decode attention over [L, seq_len) per lane;\n+  phase C: `merge_state` (already in-tree, used by DCP).\n+Blockers to solve first: decode runs inside a CUDA graph (L is data dependent),\n+and the merge changes the softmax reduction order (quality gate risk).\n+\n+## Diagnostic gotchas (cost real time)\n+- `decode_attention_fwd` in a standalone loop returns **nonsense at bs=8**\n+  (0.035 ms for 200 MB). Trust bs=20 numbers; cross-check every probe against\n+  bytes/236 GB/s.\n+- Isolated probes re-running the same buffers get cross-iteration L2 reuse;\n+  flush with a 32-64 MB fill between iterations before believing a number.\n+- `develop_profile` nsys per-kernel `device_ns` is unusable for small kernels\n+  (a 20 us rmsnorm on 8 tokens reports 88 us). Use **call counts** (they are\n+  exact: `_fwd_kernel` calls / 28 = forwards) and large-kernel totals only.\n+- A probe that imports `torch.nn.functional.linear` needs matching shapes per\n+  matrix (down_proj is (hidden, inter)); a shape error kills the whole run.\n",
+      "path": "skills/gb10-decode-cost-model.md",
+      "removed_lines": 0,
+      "status": "added",
+      "truncated": false
+    },
+    {
+      "added_lines": 120,
+      "diff": "--- a/skills/gb10-prefill-attention.md\n+++ b/skills/gb10-prefill-attention.md\n@@ -0,0 +1,120 @@\n+---\n+name: gb10-prefill-attention\n+description: >\n+  Measured cost structure of this engine's Triton prefill attention on GB10: the\n+  isolated per-stage timings (which supersede the old nsys-derived table), the\n+  BLOCK_M register-spill defect that made sliding-window prefill layers 2.5-3.4x\n+  slower than they need to be (fix: engine 045ffa61, quality-valid, W2 TTFT 1.38x),\n+  the full-layer block-size sweep (BM=128 does not fit in 99 KB of smem), and the\n+  module-rewrite diagnostic recipe. Read this before touching prefill.\n+---\n+\n+# Prefill attention on GB10 (SM121) — measured, and the fix that worked\n+\n+## ISOLATED re-measurement (segment 5) — use these numbers, not the nsys ones\n+`diagnostics/probe_full_attn_prefill.py` times the real entry point\n+(`extend_attention_fwd`, full layer, q=8192, H=8, KVH=2, D=256) per stage:\n+\n+| case | stock (BM64/BN64/w8/s1) | note |\n+|---|---|---|\n+| c2 prefix stage (q8192 over prefix 8192) | 15.41 ms | 549 GFLOP -> 35.6 TFLOPS, 558 GB/s of requested bytes |\n+| c2 causal stage | 5.81 ms | 48.6 TFLOPS |\n+| c2 full | 25.46 ms | 32.4 TFLOPS |\n+| c1 full (prefix 0, causal) | 5.71 ms | 48.5 TFLOPS |\n+\n+So a 16K cold prefill's 7 full layers cost ~7*(5.7+25.5*0.5) ~ 130 ms, i.e. ~12%\n+of the ~1120 ms W2 TTFT — **not the 51% the nsys table implied**. The old 53.4 ms\n+\"c2 full\" figure was an inflated in-situ nsys duration. Prefill attention is\n+therefore a ~1% lever on the weighted score: do not spend a segment here.\n+The linear GEMMs (~44 TFLOP at 95-99 TFLOPS = 465 ms) are ~42% of the TTFT and\n+sit at the device ceiling; elementwise/norm/rope is ~13%.\n+\n+### Full-layer block-size sweep (all measured, all in the diagnostic above)\n+| variant | result |\n+|---|---|\n+| BM=128, BN=64, w8/w16, s1 | **OutOfResources 114688 B > 101376 B** (q tile alone is 64 KB) |\n+| BM=128, BN=32, w8, s1 | 0.726x, spills 152 regs, not bit-exact |\n+| BM=128, BN=32, w16, s2 | OutOfResources 106496 B |\n+| BM=64, BN=64, w16, s1 | 0.810x, bit-exact, 50 spills |\n+| BM=64, BN=64, w8, s1 (stock) | 1.000x, bit-exact, 248 regs, 0 spills, 73728 B smem |\n+Intensity per KV tile is exactly BLOCK_M flops/byte, so BLOCK_M is the only\n+bit-exact lever and 128 does not fit. Any further prefill gain needs a kernel\n+restructure (split-D dots to free shared memory for num_stages 2), which changes\n+the QK accumulation order and therefore the numerics — the quality gate is known\n+to reject attention-numerics changes (flashinfer), so budget a quality run.\n+\n+## Where prefill time goes (16K cold prompt, 2 chunks of 8192)  [nsys-era table]\n+| component | ms | note |\n+|---|---|---|\n+| 7 full-attention layers | 571 | Triton `extend_attention._fwd_kernel`, 28.7 (kv 8192) + 52.9 (kv 16384) per layer |\n+| 21 sliding-window layers | 612 | same kernel, 12.6 (prefix 0) + 16.6 (prefix 8192) per layer |\n+| linear GEMMs (44.2 TFLOP) | ~465 | cuBLAS at 95-99 TFLOPS = the measured device ceiling |\n+| elementwise/norm/rope/gate | ~150 | act_and_mul, fused_add_rmsnorm, fused_rope |\n+Softmax/TTFT measured 1535-1577 ms, so **~61% of a 16K TTFT is prefill attention**\n+and the GEMM is already at its ceiling.\n+\n+## The defect: BLOCK_M=64 with head_dim 256 spills registers\n+`_get_block_sizes_for_extend_attention` (sglang/kernels/ops/attention/extend_attention.py)\n+takes the `arch.is_sm(12)` branch for GB10 (capability 12.1) and used\n+`BLOCK_M, BLOCK_N = (64, 64)`, `num_warps=8`, `num_stages=1` for head_dim 256.\n+The CTA shared-memory limit on GB10 is **101376 B (99 KB)**, so with a 32 KB K tile\n++ 32 KB V tile `num_stages=2` needs 106496 B and cannot be selected — 1 stage is\n+forced. What actually hurts is the 64-row query tile: a 64x256 fp32 accumulator +\n+64x256 bf16 q tile spills. Measured per layer, q=8192, H=8, KVH=2, D=256:\n+\n+| case | BLOCK_M=64 | BLOCK_M=32 | result |\n+|---|---|---|---|\n+| win 511, prefix 0 | 12.61 ms | 3.72 ms | 3.39x, **bit-eq** |\n+| win 511, prefix 8192 | 16.55 | 5.67 | 2.92x, bit-eq |\n+| win 511, prefix 11770 | 18.38 | 6.55 | 2.81x, bit-eq |\n+| win 511, prefix 57344 | 44.65 | 17.54 | 2.55x, bit-eq |\n+| full (-1), prefix 8192 | 53.41 | 85.13 | **0.63x — keep 64 for full layers** |\n+\n+BLOCK_M only re-partitions rows (BLOCK_N, and so the online-softmax reduction\n+order, is untouched), so the change is bitwise identical and passes the quality\n+gate unchanged (all 6 case groups pass). A window layer re-reads almost no KV, so\n+the halved tile costs no extra traffic; a full layer re-reads the whole prefix per\n+query tile, which is why 32 rows halves its arithmetic intensity and loses.\n+\n+Fix shipped as: `_get_block_sizes_for_extend_attention(Lq, Lv, sliding_window_size=-1)`,\n+called with `sliding_window_size` from `extend_attention_fwd`; sm12 + Lq<=256 +\n+window>0 -> (32, 64). Engine `045ffa61a516` (parent 9c322f93 = gemv):\n+W2 TTFT 1556 -> 1119 ms (screen ratio 1.383), G64K TTFT 10050 -> 8396 ms, W1/W3/\n+W4/W5 flat, chunk_p95 flat, all six quality groups valid.\n+\n+## Dead ends (measured, don't re-spend)\n+- **Clamping the prefix loop start** to the window (the same bound stage 2 already\n+  applies) changes nothing: bit-identical *and* the same time. Disabling the\n+  prefix loop entirely (`noprefix`) is also bit-identical and just as fast, i.e.\n+  the prefix loop body contributes neither time nor output in this configuration.\n+  Do not chase \"the windowed layer scans the whole prefix\".\n+- BLOCK_N=32 + num_stages=2 (the only pipelined option inside 99 KB) is 2x faster\n+  for windowed layers at long prefix but changes numerics (1-ULP) and is neutral/\n+  slower for full layers; the BLOCK_M fix is strictly better.\n+- `num_warps=4` is worse for full layers (68 vs 53 ms at kv 16384) and only\n+  ~9% better for windowed ones.\n+- Prefill CUDA graphs are a non-issue: the capture buckets stop at 4096 tokens\n+  (`cuda_graph_config.prefill.max_bs` default 2048), so an 8192-token chunk runs\n+  eager; launch overhead is hidden behind a 1.5 s prefill anyway.\n+\n+## Reusable diagnostic recipe (no rebuild needed)\n+`diagnostic_submit` a script that re-execs the engine module with a patched source\n+string, then times the real entry point:\n+\n+```python\n+import sglang.kernels.ops.attention.extend_attention as _ea\n+src = open(_ea.__file__).read().replace(ANCHOR, PATCHED_ANCHOR)\n+mod = types.ModuleType(\"ea_variant\"); mod.__file__ = _ea.__file__\n+mod.__package__ = \"sglang.kernels.ops.attention\"\n+exec(compile(src, _ea.__file__, \"exec\"), mod.__dict__)   # fresh module, own JIT cache\n+```\n+then call `mod.extend_attention_fwd(...)` and compare bitwise against the stock\n+module's output. This turns a 30-min rebuild+quality+screen loop into a 30-second\n+measurement, and \"bit-eq\" tells you in advance that the quality gate will pass.\n+Useful anchors: the `_get_block_sizes_for_extend_attention(...)` call, the\n+`num_stages = ... if kimi_k3_shape else 1` line, the `for start_n in range(0,\n+prefix_end, BLOCK_N_PREFIX)` prefix loop.\n+Call shape that worked: `extend_attention_fwd(q, k_ext, v_ext, o, k_buf, v_buf,\n+qo_indptr, kv_indptr, kv_indices, None, True, None, q_len, 1.0, 1.0,\n+sm_scale=D**-0.5, logit_cap=0.0, sliding_window_size=win)` with\n+kv_indptr=[0, prefix+q_len], kv_indices=arange(prefix+q_len).\n",
+      "path": "skills/gb10-prefill-attention.md",
+      "removed_lines": 0,
+      "status": "added",
+      "truncated": false
+    },
+    {
+      "added_lines": 10,
+      "diff": "--- a/skills/shared-prefix-decode-plan.md\n+++ b/skills/shared-prefix-decode-plan.md\n@@ -1,11 +1,16 @@\n ---\n name: shared-prefix-decode-plan\n description: >\n-  Status: MEASURED AND MOSTLY VOID. The memory system already extracts ~2.9x\n-  reuse from radix-shared prefix slots, so a \"read the prefix once\" kernel can\n-  buy at most ~1.04-1.07x. Kept for the measurement, plus the reusable\n-  head-permutation trick for running many query rows through the existing Triton\n-  decode kernel, and the CUDA-graph pitfalls. Read this before re-proposing it.\n+  Status: SUPERSEDED IN PART — read skills/gb10-decode-cost-model.md first.\n+  Segment 5 showed the earlier \"the HW already gets 2.9x reuse\" verdict came from\n+  an isolated probe whose 25 MB working set was being served from L2 across\n+  iterations; in the real engine a no-cache run and a 9003-cached run have the\n+  same tpot, i.e. the shared prefix IS re-read per lane. The open lever is real\n+  (~1.46x W5, ~1.29x W3) but the previous implementation (engine 0d4d8b14) passed\n+  quality and measured ~0, so find out why before rebuilding it. Kept for the\n+  original measurement, the reusable head-permutation trick for running many\n+  query rows through the existing Triton decode kernel, and the CUDA-graph\n+  pitfalls.\n ---\n \n # Shared-prefix (Hydragen-style) decode — measured, mostly void\n",
+      "path": "skills/shared-prefix-decode-plan.md",
+      "removed_lines": 5,
+      "status": "modified",
+      "truncated": false
+    },
+    {
+      "added_lines": 10,
+      "diff": "--- a/workflows/tiered-evaluation.md\n+++ b/workflows/tiered-evaluation.md\n@@ -34,3 +34,13 @@\n - Watch `chunk_p95_ms` (≤120) and `unfinished_count` (0) on every run; and\n   read the `w4_cold_observational` block (per-request tpot, output lengths, EOS\n   counts) before trusting a W4_cold number.\n+\n+## Nomination\n+`finish_exploration` needs the nominated engine to have its **own**\n+`confirm_performance` result in the current run: E0 itself returns\n+`status: needs_repeats, pairs: 0` (it is only the frozen reference arm), so\n+\"retain E0\" still costs a full confirm if you want it recorded as a nomination.\n+Budget ~2-2.5 h for that (the independent cold build dominates), and remember\n+the cold build measures ~1% slower overall / ~2-3% slower on W2 than the\n+incremental build of the same source — a candidate must clear W2 by ≥2.5% to\n+survive the tier.\n",
+      "path": "workflows/tiered-evaluation.md",
+      "removed_lines": 0,
+      "status": "modified",
+      "truncated": false
+    }
+  ],
+  "diff_left": "133f628355ad83f900f2ee1a56a443a48d7ff52334b375e3e61f60b5f86ad452",
+  "diff_right": "287139e4fea4302c72fbe535a46a1dd7653d2072714a233b0bffb7f52087002e",
+  "loaded_harness": null,
+  "versions": [
+    {
+      "evidence": {
+        "activated": true,
+        "attached_sessions": [],
+        "invoked_tools": 0,
+        "prompt_loaded_turns": 192,
+        "submitted": true
+      },
+      "files": [
+        "memory/NOTES.md",
+        "prompts/START_HERE.md",
+        "skills/gb10-decode-bandwidth-analysis.md",
+        "skills/sglang-gb10-engine-workflow.md",
+        "skills/shared-prefix-decode-plan.md",
+        "workflows/tiered-evaluation.md"
+      ],
+      "id": "133f628355ad83f900f2ee1a56a443a48d7ff52334b375e3e61f60b5f86ad452",
+      "load": {
+        "extensions": [],
+        "memory": [
+          "memory/NOTES.md"
+        ],
+        "prompts": [
+          "prompts/START_HERE.md"
+        ],
+        "skills": [
+          "skills/sglang-gb10-engine-workflow.md",
+          "skills/gb10-decode-bandwidth-analysis.md",
+          "skills/shared-prefix-decode-plan.md"
+        ],
+        "workflows": [
+          "workflows/tiered-evaluation.md"
+        ]
+      }
+    },
+    {
+      "evidence": {
+        "activated": true,
+        "attached_sessions": [
+          4
+        ],
+        "invoked_tools": 0,
+        "prompt_loaded_turns": 200,
+        "submitted": true
+      },
+      "files": [
+        "memory/NOTES.md",
+        "prompts/START_HERE.md",
+        "skills/gb10-decode-bandwidth-analysis.md",
+        "skills/gb10-decode-cost-model.md",
+        "skills/gb10-prefill-attention.md",
+        "skills/sglang-gb10-engine-workflow.md",
+        "skills/shared-prefix-decode-plan.md",
+        "workflows/tiered-evaluation.md"
+      ],
+      "id": "287139e4fea4302c72fbe535a46a1dd7653d2072714a233b0bffb7f52087002e",
+      "load": {
+        "extensions": [],
+        "memory": [
+          "memory/NOTES.md"
+        ],
+        "prompts": [
+          "prompts/START_HERE.md"
+        ],
+        "skills": [
+          "skills/gb10-decode-cost-model.md",
+          "skills/gb10-decode-bandwidth-analysis.md",
+          "skills/gb10-prefill-attention.md",
+          "skills/sglang-gb10-engine-workflow.md",
+          "skills/shared-prefix-decode-plan.md"
+        ],
+        "workflows": [
+          "workflows/tiered-evaluation.md"
+        ]
+      }
+    },
+    {
+      "evidence": {
+        "activated": true,
+        "attached_sessions": [],
+        "invoked_tools": 0,
+        "prompt_loaded_turns": 384,
+        "submitted": true
+      },
+      "files": [
+        "memory/NOTES.md",
+        "prompts/START_HERE.md",
+        "skills/gb10-decode-bandwidth-analysis.md",
+        "skills/sglang-gb10-engine-workflow.md",
+        "skills/shared-prefix-decode-plan.md",
+        "workflows/tiered-evaluation.md"
+      ],
+      "id": "54ad539b83d7a1c2274f111c33906be118b77f1c6a00d78985d8ba721a3562a4",
+      "load": {
+        "extensions": [],
+        "memory": [
+          "memory/NOTES.md"
+        ],
+        "prompts": [
+          "prompts/START_HERE.md"
+        ],
+        "skills": [
+          "skills/sglang-gb10-engine-workflow.md",
+          "skills/gb10-decode-bandwidth-analysis.md",
+          "skills/shared-prefix-decode-plan.md"
+        ],
+        "workflows": [
+          "workflows/tiered-evaluation.md"
+        ]
+      }
+    },
+    {
+      "evidence": {
+        "activated": true,
+        "attached_sessions": [
+          3
+        ],
+        "invoked_tools": 0,
+        "prompt_loaded_turns": 194,
+        "submitted": true
+      },
+      "files": [
+        "memory/NOTES.md",
+        "prompts/START_HERE.md",
+        "skills/gb10-decode-bandwidth-analysis.md",
+        "skills/gb10-prefill-attention.md",
+        "skills/sglang-gb10-engine-workflow.md",
+        "skills/shared-prefix-decode-plan.md",
+        "workflows/tiered-evaluation.md"
+      ],
+      "id": "6eede6d0d92bb7c8cd7b5d4ede5d6124350341653ffb7f8c6a8bef166c17f7a3",
+      "load": {
+        "extensions": [],
+        "memory": [
+          "memory/NOTES.md"
+        ],
+        "prompts": [
+          "prompts/START_HERE.md"
+        ],
+        "skills": [
+          "skills/gb10-prefill-attention.md",
+          "skills/gb10-decode-bandwidth-analysis.md",
+          "skills/sglang-gb10-engine-workflow.md",
+          "skills/shared-prefix-decode-plan.md"
+        ],
+        "workflows": [
+          "workflows/tiered-evaluation.md"
+        ]
+      }
+    },
+    {
+      "evidence": {
+        "activated": false,
+        "attached_sessions": [
+          1
+        ],
+        "invoked_tools": 0,
+        "prompt_loaded_turns": 0,
+        "submitted": false
+      },
+      "files": [],
+      "id": "bf9aa451b7f7fe7c78adec61db7fe279375c1ce3b80ad4f8fb79eb120d859263",
+      "load": {
+        "extensions": [],
+        "memory": [],
+        "prompts": [],
+        "skills": [],
+        "workflows": []
+      }
+    },
+    {
+      "evidence": {
+        "activated": true,
+        "attached_sessions": [
+          2
+        ],
+        "invoked_tools": 0,
+        "prompt_loaded_turns": 384,
+        "submitted": true
+      },
+      "files": [
+        "memory/NOTES.md",
+        "prompts/START_HERE.md",
+        "skills/gb10-decode-bandwidth-analysis.md",
+        "skills/sglang-gb10-engine-workflow.md",
+        "skills/shared-prefix-decode-plan.md",
+        "workflows/tiered-evaluation.md"
+      ],
+      "id": "cbb08516e2022651b56e56b17fc804ab7b1c6e044cb08afb9b8cbece54c7ae4f",
+      "load": {
+        "extensions": [],
+        "memory": [
+          "memory/NOTES.md"
+        ],
+        "prompts": [
+          "prompts/START_HERE.md"
+        ],
+        "skills": [
+          "skills/sglang-gb10-engine-workflow.md",
+          "skills/gb10-decode-bandwidth-analysis.md",
+          "skills/shared-prefix-decode-plan.md"
+        ],
+        "workflows": [
+          "workflows/tiered-evaluation.md"
+        ]
+      }
+    }
+  ]
+}

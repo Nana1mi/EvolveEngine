@@ -1,0 +1,2579 @@
+{
+  "breakdown": {
+    "build_ms": 18139.0,
+    "measure_ms": 3246220.0,
+    "model_stream_ms": 325662.9998719994,
+    "model_ttft_ms": 139695.0,
+    "other_worker_ms": 0.0,
+    "pi_tool_ms": 3947882.980081999,
+    "quality_ms": 1045398.0,
+    "research_ms": 0.0
+  },
+  "lanes": [
+    "Model TTFT",
+    "Model Stream",
+    "Pi Tools",
+    "Research",
+    "Worker Build",
+    "Worker Quality",
+    "Worker Measure",
+    "Worker Other"
+  ],
+  "spans": [
+    {
+      "duration_ms": 2753,
+      "end_ms": 10230,
+      "engine": "bb6692df9207c5dc6b163c79c411a6627b23b8f395e0aef8a59bbd08c413fdaa",
+      "evidence": "25a89161c64dad070e1d40ade27f2b4052f2a96dd87d00d08d9988b6066a338b",
+      "label": "build bb6692df92",
+      "lane": "Worker Build",
+      "start_ms": 7477,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 252657,
+      "end_ms": 263674,
+      "engine": "bb6692df9207c5dc6b163c79c411a6627b23b8f395e0aef8a59bbd08c413fdaa",
+      "evidence": "cae693abb941cd7e369270da6232cc718aaf05bbb8d0b4a24175fadabb593597",
+      "label": "quality bb6692df92",
+      "lane": "Worker Quality",
+      "start_ms": 11017,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 605.0,
+      "end_ms": 385826.970846,
+      "label": "S1 #1 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 385221.970846,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 479.99993599997833,
+      "end_ms": 386306.970782,
+      "label": "S1 #1 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 385826.970846,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 6015.739470999979,
+      "end_ms": 392334.2374,
+      "engine": null,
+      "label": "facts facts",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 386318.497929,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 25.920288000022992,
+      "end_ms": 386345.29115,
+      "engine": null,
+      "label": "bash cd /scratch/work && ls && echo \"---\" && git stat",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 386319.370862,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1257.0,
+      "end_ms": 393603.970782,
+      "label": "S1 #2 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 392346.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 3415.9999360000365,
+      "end_ms": 397019.970718,
+      "label": "S1 #2 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 393603.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 5972.764071000041,
+      "end_ms": 403013.435966,
+      "engine": "02f112aab7bf8de9905215d3362d3b0991312a27a64e9d7e2039173c29e4d595",
+      "label": "engine_diff engine_diff 02f112aab7",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 397040.671895,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 11886.045372000022,
+      "end_ms": 408926.739011,
+      "engine": "9d26da2f655b90f2f5c16c1d972bcb51c516d1aa8d7ba1cbc39dddc2e4a19616",
+      "label": "engine_diff engine_diff 9d26da2f65",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 397040.693639,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 837.0,
+      "end_ms": 409771.970782,
+      "label": "S1 #3 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 408934.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 8139.0,
+      "end_ms": 417910.970782,
+      "label": "S1 #3 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 409771.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 6058.945668999979,
+      "end_ms": 424024.692284,
+      "engine": null,
+      "label": "history_search history_search",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 417965.746615,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 20.818282999971416,
+      "end_ms": 417987.213925,
+      "engine": null,
+      "label": "bash cd /scratch/work && grep -rn \"fa4\" python/sglang",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 417966.395642,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1049.0,
+      "end_ms": 425079.970782,
+      "label": "S1 #4 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 424030.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1446.0000640000217,
+      "end_ms": 426525.970846,
+      "label": "S1 #4 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 425079.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 5976.40042900003,
+      "end_ms": 432515.277971,
+      "engine": null,
+      "label": "history_read history_read",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 426538.877542,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 795.0,
+      "end_ms": 433318.970718,
+      "label": "S1 #5 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 432523.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 12124.000063999963,
+      "end_ms": 445442.970782,
+      "label": "S1 #5 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 433318.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 5.974891999969259,
+      "end_ms": 445522.426795,
+      "engine": null,
+      "label": "bash cd /scratch/work && sed -n '1520,1570p' python/s",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 445516.451903,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 8.168822000036016,
+      "end_ms": 445525.403065,
+      "engine": null,
+      "label": "bash cd /scratch/work && ls python/sglang/kernels/ops",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 445517.234243,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1092.0,
+      "end_ms": 446622.970782,
+      "label": "S1 #6 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 445530.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1860.9999360000365,
+      "end_ms": 448483.970718,
+      "label": "S1 #6 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 446622.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 3.68483300000662,
+      "end_ms": 448503.171714,
+      "engine": null,
+      "label": "bash cd /scratch/work && cat > ee_runtime.json <<'EOF",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 448499.486881,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1303.0,
+      "end_ms": 449811.970654,
+      "label": "S1 #7 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 448508.970654,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 211.00012799998512,
+      "end_ms": 450022.970782,
+      "label": "S1 #7 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 449811.970654,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 662.3469530000002,
+      "end_ms": 450691.553795,
+      "engine": "02f112aab7bf8de9905215d3362d3b0991312a27a64e9d7e2039173c29e4d595",
+      "label": "candidate_submit candidate_submit ee_runtime.json",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 450029.206842,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 933.0,
+      "end_ms": 451632.970718,
+      "label": "S1 #8 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 450699.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1246.0000639999635,
+      "end_ms": 452878.970782,
+      "label": "S1 #8 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 451632.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 16.182315000041854,
+      "end_ms": 452944.846451,
+      "engine": null,
+      "label": "submit_job submit_job",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 452928.664136,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1719.0,
+      "end_ms": 454701.970782,
+      "label": "S1 #9 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 452982.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 273.99993600003654,
+      "end_ms": 454975.970718,
+      "label": "S1 #9 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 454701.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 14781.955429000023,
+      "end_ms": 469764.652913,
+      "engine": null,
+      "label": "job_wait job_wait",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 454982.697484,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 14,
+      "end_ms": 457323,
+      "engine": "639af10f137efaa0d1a702ff51bc4b532272241916e903840a4ff5104057c0a7",
+      "evidence": "7678ab6d872a8b4f85cd629ec2c64c0d0bd587c11ab3bbef96748657909e1e34",
+      "label": "build 639af10f13",
+      "lane": "Worker Build",
+      "start_ms": 457309,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 4985,
+      "end_ms": 463082,
+      "engine": "1439e1012aeda5026a2729279cb1334c71f4b57d93779b51fa7fec51b58814e1",
+      "evidence": "deed5c43b70b2e99719527bb255d83cf823593ee1962e4e7b05f692e36d63eaf",
+      "label": "build 1439e1012a",
+      "lane": "Worker Build",
+      "start_ms": 458097,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 5091,
+      "end_ms": 469023,
+      "engine": "02f112aab7bf8de9905215d3362d3b0991312a27a64e9d7e2039173c29e4d595",
+      "evidence": "c36ac773740ce17c60e1b7f49a9caf3bed36916f80a5736bcf8a1d89a153624d",
+      "label": "build 02f112aab7",
+      "lane": "Worker Build",
+      "start_ms": 463932,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 971.0,
+      "end_ms": 470742.970718,
+      "label": "S1 #10 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 469771.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1333.9999359999783,
+      "end_ms": 472076.970654,
+      "label": "S1 #10 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 470742.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 28.569837999995798,
+      "end_ms": 472119.050319,
+      "engine": null,
+      "label": "submit_job submit_job",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 472090.480481,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1122.0,
+      "end_ms": 473243.970846,
+      "label": "S1 #11 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 472121.970846,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 392404,
+      "end_ms": 864645,
+      "engine": "02f112aab7bf8de9905215d3362d3b0991312a27a64e9d7e2039173c29e4d595",
+      "evidence": "4d9dde644bee52aa5b7778ac85f685bee2576eed22aef94477a137358b9419ef",
+      "label": "quality 02f112aab7",
+      "lane": "Worker Quality",
+      "start_ms": 472241,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1701.0000639999635,
+      "end_ms": 474944.97091,
+      "label": "S1 #11 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 473243.970846,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 3.972609000047669,
+      "end_ms": 474961.682443,
+      "engine": null,
+      "label": "bash cd /scratch/work/python/sglang/kernels/ops/atten",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 474957.709834,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1062.0,
+      "end_ms": 476025.970718,
+      "label": "S1 #12 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 474963.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 252.00012799998512,
+      "end_ms": 476277.970846,
+      "label": "S1 #12 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 476025.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1.0,
+      "end_ms": 476294.419811,
+      "engine": null,
+      "label": "bash cd /scratch/work/python/sglang/kernels/ops/atten",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 476293.419811,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1365.0,
+      "end_ms": 477660.970718,
+      "label": "S1 #13 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 476295.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 869.0001279999851,
+      "end_ms": 478529.970846,
+      "label": "S1 #13 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 477660.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 9.254423999984283,
+      "end_ms": 478546.486126,
+      "engine": null,
+      "label": "bash cd /scratch/work/python/sglang/kernels/ops/atten",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 478537.231702,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 891.0,
+      "end_ms": 479438.970718,
+      "label": "S1 #14 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 478547.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 261.99993599997833,
+      "end_ms": 479700.970654,
+      "label": "S1 #14 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 479438.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 6.863612999964971,
+      "end_ms": 479714.086118,
+      "engine": null,
+      "label": "bash cd /scratch/work/python/sglang/kernels/ops/atten",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 479707.222505,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1209.0,
+      "end_ms": 480927.970782,
+      "label": "S1 #15 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 479718.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 2847.9999360000365,
+      "end_ms": 483775.970718,
+      "label": "S1 #15 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 480927.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1.0,
+      "end_ms": 483795.966661,
+      "engine": null,
+      "label": "bash cd /scratch/work/python/sglang/kernels/ops/atten",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 483794.966661,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 665.0,
+      "end_ms": 484462.970846,
+      "label": "S1 #16 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 483797.970846,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 17768.999872000015,
+      "end_ms": 502231.970718,
+      "label": "S1 #16 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 484462.970846,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 8841.190401000029,
+      "end_ms": 511114.435751,
+      "engine": null,
+      "label": "history_search history_search",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 502273.24535,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 9.888264000008348,
+      "end_ms": 502283.15099,
+      "engine": null,
+      "label": "bash ls -la /scratch/harness/ /scratch/harness/skills",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 502273.262726,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 651.0,
+      "end_ms": 511772.970846,
+      "label": "S1 #17 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 511121.970846,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1820.0000639999635,
+      "end_ms": 513592.97091,
+      "label": "S1 #17 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 511772.970846,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 2.1208089999854565,
+      "end_ms": 513615.32155,
+      "engine": null,
+      "label": "job_status job_status",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 513613.200741,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1.0,
+      "end_ms": 513614.228357,
+      "engine": null,
+      "label": "bash sed -n '1,60p' /scratch/harness/skills/gb10-what",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 513613.228357,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 887.0,
+      "end_ms": 514509.970782,
+      "label": "S1 #18 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 513622.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 2725.0,
+      "end_ms": 517234.970782,
+      "label": "S1 #18 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 514509.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 6099.89299100003,
+      "end_ms": 523359.517118,
+      "engine": null,
+      "label": "history_list history_list",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 517259.624127,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1.0,
+      "end_ms": 517260.634495,
+      "engine": null,
+      "label": "bash tail -40 /scratch/harness/memory/NOTES.md && ech",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 517259.634495,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1044.0,
+      "end_ms": 524410.970782,
+      "label": "S1 #19 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 523366.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 2633.9998719999567,
+      "end_ms": 527044.970654,
+      "label": "S1 #19 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 524410.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 6.509992999956012,
+      "end_ms": 527076.686195,
+      "engine": null,
+      "label": "bash cd /scratch/harness && grep -rn \"closed on GB10\\",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 527070.176202,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 4.114944000029936,
+      "end_ms": 527074.313434,
+      "engine": null,
+      "label": "job_status job_status",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 527070.19849,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1436.0,
+      "end_ms": 528518.970782,
+      "label": "S1 #20 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 527082.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1840.0,
+      "end_ms": 530358.970782,
+      "label": "S1 #20 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 528518.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1.0,
+      "end_ms": 530381.475381,
+      "engine": null,
+      "label": "bash cd /scratch/harness && sed -n '105,130p' skills/",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 530380.475381,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1726.0,
+      "end_ms": 532107.970846,
+      "label": "S1 #21 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 530381.970846,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 12178.0,
+      "end_ms": 544285.970846,
+      "label": "S1 #21 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 532107.970846,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 5.2268029999686405,
+      "end_ms": 544373.666583,
+      "engine": null,
+      "label": "write /scratch/harness/skills/gb10-fa4-sm120-attention",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 544368.43978,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1384.0,
+      "end_ms": 545764.970654,
+      "label": "S1 #22 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 544380.970654,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 4608.0,
+      "end_ms": 550372.970654,
+      "label": "S1 #22 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 545764.970654,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1.0,
+      "end_ms": 550406.285739,
+      "engine": null,
+      "label": "edit /scratch/harness/skills/gb10-runtime-config-knob",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 550405.285739,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1.0,
+      "end_ms": 550406.312475,
+      "engine": null,
+      "label": "job_status job_status",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 550405.312475,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1646.0,
+      "end_ms": 552053.970718,
+      "label": "S1 #23 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 550407.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 2705.0000640000217,
+      "end_ms": 554758.970782,
+      "label": "S1 #23 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 552053.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1.0,
+      "end_ms": 554784.970681,
+      "engine": null,
+      "label": "edit /scratch/harness/skills/gb10-whats-left.md",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 554783.970681,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1.0,
+      "end_ms": 554784.998169,
+      "engine": null,
+      "label": "bash cd /scratch/harness && grep -n \"1.17241\\|1439e10",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 554783.998169,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1629.0,
+      "end_ms": 556417.970654,
+      "label": "S1 #24 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 554788.970654,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 3446.0000640000217,
+      "end_ms": 559863.970718,
+      "label": "S1 #24 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 556417.970654,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1.0,
+      "end_ms": 559895.420071,
+      "engine": null,
+      "label": "edit /scratch/harness/prompts/START_HERE.md",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 559894.420071,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1.0,
+      "end_ms": 559895.455575,
+      "engine": null,
+      "label": "job_status job_status",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 559894.455575,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1141.0,
+      "end_ms": 561036.970718,
+      "label": "S1 #25 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 559895.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1335.0,
+      "end_ms": 562371.970718,
+      "label": "S1 #25 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 561036.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1.0,
+      "end_ms": 562397.38569,
+      "engine": null,
+      "label": "bash cd /scratch/harness && sed -n '525,540p' memory/",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 562396.38569,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1486.0,
+      "end_ms": 563884.970782,
+      "label": "S1 #26 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 562398.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 2918.9999359999783,
+      "end_ms": 566803.970718,
+      "label": "S1 #26 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 563884.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1.0,
+      "end_ms": 566830.045079,
+      "engine": null,
+      "label": "edit /scratch/harness/memory/NOTES.md",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 566829.045079,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 3.983422000077553,
+      "end_ms": 566833.048789,
+      "engine": null,
+      "label": "job_status job_status",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 566829.065367,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1595.0,
+      "end_ms": 568432.970846,
+      "label": "S1 #27 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 566837.970846,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 15189.999935999978,
+      "end_ms": 583622.970782,
+      "label": "S1 #27 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 568432.970846,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 6.05571499990765,
+      "end_ms": 583682.534287,
+      "engine": null,
+      "label": "save_checkpoint save_checkpoint 1439e1012a",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 583676.478572,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 17.477590999915265,
+      "end_ms": 583693.966803,
+      "engine": null,
+      "label": "history_list history_list 9d26da2f65",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 583676.489212,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1685.0,
+      "end_ms": 585385.970654,
+      "label": "S1 #28 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 583700.970654,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 457.00012800004333,
+      "end_ms": 585842.970782,
+      "label": "S1 #28 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 585385.970654,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 5941.884927999927,
+      "end_ms": 591844.753035,
+      "engine": null,
+      "label": "history_list history_list 9d26da2f65",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 585902.868107,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1368.0,
+      "end_ms": 593221.970846,
+      "label": "S1 #29 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 591853.970846,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 648.0,
+      "end_ms": 593869.970846,
+      "label": "S1 #29 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 593221.970846,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 6032.337136000046,
+      "end_ms": 599911.840906,
+      "engine": "9d26da2f655b90f2f5c16c1d972bcb51c516d1aa8d7ba1cbc39dddc2e4a19616",
+      "label": "history_read history_read",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 593879.50377,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1243.0,
+      "end_ms": 601164.970846,
+      "label": "S1 #30 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 599921.970846,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 9322.999871999957,
+      "end_ms": 610487.970718,
+      "label": "S1 #30 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 601164.970846,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1.0,
+      "end_ms": 610540.592264,
+      "engine": null,
+      "label": "bash cd /scratch/work && grep -rn \"requested_num_spli",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 610539.592264,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 5.800432999967597,
+      "end_ms": 610545.401673,
+      "engine": null,
+      "label": "job_status job_status",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 610539.60124,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1508.0,
+      "end_ms": 612057.970846,
+      "label": "S1 #31 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 610549.970846,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 309.99987199995667,
+      "end_ms": 612367.970718,
+      "label": "S1 #31 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 612057.970846,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 126.39455900003668,
+      "end_ms": 612542.440605,
+      "engine": null,
+      "label": "bash cd /scratch/work && grep -rln \"select_num_splits",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 612416.046046,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1731.0,
+      "end_ms": 614282.970718,
+      "label": "S1 #32 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 612551.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 292.00006400002167,
+      "end_ms": 614574.970782,
+      "label": "S1 #32 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 614282.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1.0,
+      "end_ms": 614624.899982,
+      "engine": null,
+      "label": "bash cd /scratch/work && sed -n '450,520p' python/sgl",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 614623.899982,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1214.0,
+      "end_ms": 615839.970846,
+      "label": "S1 #33 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 614625.970846,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 740.999807999935,
+      "end_ms": 616580.970654,
+      "label": "S1 #33 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 615839.970846,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 66.88758300000336,
+      "end_ms": 616681.336258,
+      "engine": null,
+      "label": "bash cd /scratch/work && grep -rn \"requested_num_spli",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 616614.448675,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1502.0,
+      "end_ms": 618190.97091,
+      "label": "S1 #34 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 616688.97091,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 317.99974399991333,
+      "end_ms": 618508.970654,
+      "label": "S1 #34 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 618190.97091,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 6.27960200002417,
+      "end_ms": 618557.671835,
+      "engine": null,
+      "label": "bash cd /scratch/work && sed -n '240,300p' python/sgl",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 618551.392233,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 881.0,
+      "end_ms": 619440.970718,
+      "label": "S1 #35 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 618559.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1983.0,
+      "end_ms": 621423.970718,
+      "label": "S1 #35 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 619440.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 15.739708000095561,
+      "end_ms": 621448.186833,
+      "engine": null,
+      "label": "bash cd /scratch/work && grep -rn \"num_splits\" python",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 621432.447125,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1365.0,
+      "end_ms": 622842.970846,
+      "label": "S1 #36 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 621477.970846,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 23235.0,
+      "end_ms": 646077.970846,
+      "label": "S1 #36 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 622842.970846,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1806.0,
+      "end_ms": 647952.970782,
+      "label": "S1 #37 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 646146.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1.0,
+      "end_ms": 646149.035085,
+      "engine": null,
+      "label": "bash cd /scratch/work && sed -n '752,940p' python/sgl",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 646148.035085,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 4032.0001280000433,
+      "end_ms": 651984.97091,
+      "label": "S1 #37 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 647952.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1.0,
+      "end_ms": 652043.134399,
+      "engine": null,
+      "label": "bash cd /scratch/work && grep -n \"tile_n\" python/sgla",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 652042.134399,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1721.0,
+      "end_ms": 653768.970718,
+      "label": "S1 #38 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 652047.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 333.00012800004333,
+      "end_ms": 654101.970846,
+      "label": "S1 #38 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 653768.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1.0,
+      "end_ms": 654157.047114,
+      "engine": null,
+      "label": "bash cd /scratch/work && sed -n '600,660p' python/sgl",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 654156.047114,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1332.0,
+      "end_ms": 655490.970782,
+      "label": "S1 #39 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 654158.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 332.99993599997833,
+      "end_ms": 655823.970718,
+      "label": "S1 #39 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 655490.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1.0,
+      "end_ms": 655843.082766,
+      "engine": null,
+      "label": "bash cd /scratch/work && grep -rn \"def get_fwd_tile_s",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 655842.082766,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1779.0,
+      "end_ms": 657659.97091,
+      "label": "S1 #40 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 655880.97091,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 325.0,
+      "end_ms": 657984.97091,
+      "label": "S1 #40 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 657659.97091,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 13.881522000068799,
+      "end_ms": 658038.819505,
+      "engine": null,
+      "label": "bash cd /scratch/work && sed -n '401,500p' python/sgl",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 658024.937983,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 828.0,
+      "end_ms": 658869.970846,
+      "label": "S1 #41 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 658041.970846,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 6797.999871999957,
+      "end_ms": 665667.970718,
+      "label": "S1 #41 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 658869.970846,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 2399960.4908479997,
+      "end_ms": 3065694.637665,
+      "engine": null,
+      "label": "job_wait job_wait",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 665734.146817,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1072156,
+      "end_ms": 1941148,
+      "engine": "02f112aab7bf8de9905215d3362d3b0991312a27a64e9d7e2039173c29e4d595",
+      "evidence": "95aad056429ecd499651dacc2ec11ae81e5e9b4acd6c40f3e6a4949cfd8b8bf1",
+      "label": "measure 02f112aab7",
+      "lane": "Worker Measure",
+      "start_ms": 868992,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 2174064,
+      "end_ms": 4123323,
+      "engine": "02f112aab7bf8de9905215d3362d3b0991312a27a64e9d7e2039173c29e4d595",
+      "evidence": "b80d87197319acd1125f49ea6ac0cc8d654a6e053d3d434250dc92f6136db09f",
+      "label": "measure 02f112aab7",
+      "lane": "Worker Measure",
+      "start_ms": 1949259,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1973.0,
+      "end_ms": 3067680.970718,
+      "label": "S1 #42 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 3065707.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 289.00012800004333,
+      "end_ms": 3067969.970846,
+      "label": "S1 #42 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 3067680.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1063969.813385,
+      "end_ms": 4131948.966034,
+      "engine": null,
+      "label": "job_wait job_wait",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 3067979.152649,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1938.0,
+      "end_ms": 4133899.970846,
+      "label": "S1 #43 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 4131961.970846,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 51154.99993599998,
+      "end_ms": 4185054.970782,
+      "label": "S1 #43 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 4133899.970846,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 6.006621999666095,
+      "end_ms": 4185230.44163,
+      "engine": null,
+      "label": "bash cd /scratch/harness && cat >> memory/NOTES.md <<",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 4185224.435008,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 2635.0,
+      "end_ms": 4187873.970782,
+      "label": "S1 #44 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 4185238.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 783.0001280000433,
+      "end_ms": 4188656.97091,
+      "label": "S1 #44 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 4187873.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1.0,
+      "end_ms": 4188718.952504,
+      "engine": null,
+      "label": "bash cd /scratch/harness && sed -n '1,40p' prompts/ST",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 4188717.952504,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1874.0,
+      "end_ms": 4190594.97091,
+      "label": "S1 #45 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 4188720.97091,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 4729.999743999448,
+      "end_ms": 4195324.970654,
+      "label": "S1 #45 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 4190594.97091,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1.0,
+      "end_ms": 4195391.746959,
+      "engine": null,
+      "label": "edit /scratch/harness/prompts/START_HERE.md",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 4195390.746959,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 831.0,
+      "end_ms": 4196234.970718,
+      "label": "S1 #46 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 4195403.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 720.000063999556,
+      "end_ms": 4196954.970782,
+      "label": "S1 #46 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 4196234.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1.0,
+      "end_ms": 4196979.280479,
+      "engine": null,
+      "label": "bash cd /scratch/harness && sed -n '1,60p' skills/gb1",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 4196978.280479,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1582.0,
+      "end_ms": 4198599.970846,
+      "label": "S1 #47 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 4197017.970846,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 540.9998079994693,
+      "end_ms": 4199140.970654,
+      "label": "S1 #47 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 4198599.970846,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1.0,
+      "end_ms": 4199151.742,
+      "engine": null,
+      "label": "bash cd /scratch/harness && grep -n \"^## 7\\|^## 6\\|^#",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 4199150.742,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1802.0,
+      "end_ms": 4201006.970654,
+      "label": "S1 #48 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 4199204.970654,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 4918.0,
+      "end_ms": 4205924.970654,
+      "label": "S1 #48 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 4201006.970654,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1.0,
+      "end_ms": 4206010.506751,
+      "engine": null,
+      "label": "edit /scratch/harness/skills/gb10-runtime-config-knob",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 4206009.506751,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1823.0,
+      "end_ms": 4207834.970718,
+      "label": "S1 #49 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 4206011.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 4542.000191999599,
+      "end_ms": 4212376.97091,
+      "label": "S1 #49 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 4207834.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1.0,
+      "end_ms": 4212445.106564,
+      "engine": null,
+      "label": "edit /scratch/harness/skills/gb10-whats-left.md",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 4212444.106564,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 2012.0,
+      "end_ms": 4214462.970782,
+      "label": "S1 #50 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 4212450.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 746.0001280000433,
+      "end_ms": 4215208.97091,
+      "label": "S1 #50 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 4214462.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 9.743929999880493,
+      "end_ms": 4215281.964081,
+      "engine": null,
+      "label": "harness_submit harness_submit skills/gb10-fa4-sm120-attention.m",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 4215272.220151,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 2255.0,
+      "end_ms": 4217547.970654,
+      "label": "S1 #51 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 4215292.970654,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 2314.0001920005307,
+      "end_ms": 4219861.970846,
+      "label": "S1 #51 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 4217547.970654,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1.0,
+      "end_ms": 4219897.943204,
+      "engine": null,
+      "label": "bash cd /scratch/harness && find . -type f | sort &&",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 4219896.943204,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 2644.0,
+      "end_ms": 4222573.970846,
+      "label": "S1 #52 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 4219929.970846,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1476.0,
+      "end_ms": 4224049.970846,
+      "label": "S1 #52 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 4222573.970846,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 17.77776600047946,
+      "end_ms": 4224131.217632,
+      "engine": null,
+      "label": "harness_submit harness_submit memory/NOTES.md, prompts/START_HE",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 4224113.439866,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1559.0,
+      "end_ms": 4225703.97091,
+      "label": "S1 #53 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 4224144.97091,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 593.999936000444,
+      "end_ms": 4226297.970846,
+      "label": "S1 #53 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 4225703.97091,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 26.72786599956453,
+      "end_ms": 4226337.424426,
+      "engine": null,
+      "label": "harness_activate harness_activate",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 4226310.69656,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 2034.0,
+      "end_ms": 4228379.970846,
+      "label": "S1 #54 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 4226345.970846,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 18096.99980799947,
+      "end_ms": 4246476.970654,
+      "label": "S1 #54 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 4228379.970846,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 2494.0,
+      "end_ms": 4249023.970846,
+      "label": "S1 #55 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 4246529.970846,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1.0,
+      "end_ms": 4246711.755642,
+      "engine": null,
+      "label": "bash cd /scratch/harness && python3 - <<'EOF' import",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 4246710.755642,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1971.9998719999567,
+      "end_ms": 4250995.970718,
+      "label": "S1 #55 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 4249023.970846,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1.0,
+      "end_ms": 4251065.685991,
+      "engine": null,
+      "label": "edit /scratch/harness/memory/NOTES.md",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 4251064.685991,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1699.0,
+      "end_ms": 4252766.970718,
+      "label": "S1 #56 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 4251067.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1064.000063999556,
+      "end_ms": 4253830.970782,
+      "label": "S1 #56 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 4252766.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1.0,
+      "end_ms": 4253862.7884,
+      "engine": null,
+      "label": "bash cd /scratch/work && ls python/sglang/srt/manager",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 4253861.7884,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 2059.0,
+      "end_ms": 4255926.970718,
+      "label": "S1 #57 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 4253867.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 330.00019199959934,
+      "end_ms": 4256256.97091,
+      "label": "S1 #57 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 4255926.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1.0,
+      "end_ms": 4256290.495819,
+      "engine": null,
+      "label": "bash cd /scratch/work && sed -n '4552,4700p' python/s",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 4256289.495819,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 2298.0,
+      "end_ms": 4258592.970782,
+      "label": "S1 #58 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 4256294.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1715.9998719999567,
+      "end_ms": 4260308.970654,
+      "label": "S1 #58 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 4258592.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1.0,
+      "end_ms": 4260345.846854,
+      "engine": null,
+      "label": "bash cd /scratch/work && grep -rn \"class PrefillAdder",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 4260344.846854,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 2109.0,
+      "end_ms": 4262457.970654,
+      "label": "S1 #59 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 4260348.970654,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 381.00012800004333,
+      "end_ms": 4262838.970782,
+      "label": "S1 #59 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 4262457.970654,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1.0,
+      "end_ms": 4262860.020597,
+      "engine": null,
+      "label": "bash cd /scratch/work && sed -n '1077,1200p' python/s",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 4262859.020597,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 2022.0,
+      "end_ms": 4264897.970718,
+      "label": "S1 #60 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 4262875.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 2199.0001919995993,
+      "end_ms": 4267096.97091,
+      "label": "S1 #60 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 4264897.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1.0,
+      "end_ms": 4267133.894245,
+      "engine": null,
+      "label": "bash cd /scratch/work && grep -n \"is_hybrid_swa\\|pref",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 4267132.894245,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1166.0,
+      "end_ms": 4268301.970718,
+      "label": "S1 #61 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 4267135.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 330.0,
+      "end_ms": 4268631.970718,
+      "label": "S1 #61 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 4268301.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1.0,
+      "end_ms": 4268650.395459,
+      "engine": null,
+      "label": "bash cd /scratch/work && sed -n '1520,1600p' python/s",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 4268649.395459,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1384.0,
+      "end_ms": 4270052.970654,
+      "label": "S1 #62 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 4268668.970654,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 905.0001920005307,
+      "end_ms": 4270957.970846,
+      "label": "S1 #62 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 4270052.970654,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 12.623277999460697,
+      "end_ms": 4270991.013219,
+      "engine": null,
+      "label": "bash cd /scratch/work && sed -n '1940,2010p' python/s",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 4270978.389941,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 2352.0,
+      "end_ms": 4273346.970782,
+      "label": "S1 #63 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 4270994.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 5460.0,
+      "end_ms": 4278806.970782,
+      "label": "S1 #63 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 4273346.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1.0,
+      "end_ms": 4278846.476086,
+      "engine": null,
+      "label": "bash cd /scratch/work && grep -rn \"rem_input_tokens\\s",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 4278845.476086,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 2105.0,
+      "end_ms": 4280957.970654,
+      "label": "S1 #64 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 4278852.970654,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 354.0000640004873,
+      "end_ms": 4281311.970718,
+      "label": "S1 #64 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 4280957.970654,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 22.90568900015205,
+      "end_ms": 4281347.44699,
+      "engine": null,
+      "label": "bash cd /scratch/work && sed -n '4700,4790p' python/s",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 4281324.541301,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1854.0,
+      "end_ms": 4283204.970782,
+      "label": "S1 #65 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 4281350.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 2038.999936000444,
+      "end_ms": 4285243.970718,
+      "label": "S1 #65 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 4283204.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1.0,
+      "end_ms": 4285282.264854,
+      "engine": null,
+      "label": "bash cd /scratch/work && grep -rn \"max_prefill_tokens",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 4285281.264854,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 2534.0,
+      "end_ms": 4287818.970654,
+      "label": "S1 #66 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 4285284.970654,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 427.00019200053066,
+      "end_ms": 4288245.970846,
+      "label": "S1 #66 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 4287818.970654,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 55.1843429999426,
+      "end_ms": 4288310.241834,
+      "engine": null,
+      "label": "bash cd /scratch/work && grep -rn \"max_prefill_tokens",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 4288255.057491,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 2982.0,
+      "end_ms": 4291298.970654,
+      "label": "S1 #67 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 4288316.970654,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 372.00012800004333,
+      "end_ms": 4291670.970782,
+      "label": "S1 #67 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 4291298.970654,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1.0,
+      "end_ms": 4291689.017097,
+      "engine": null,
+      "label": "bash cd /scratch/work && sed -n '60,110p' python/sgla",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 4291688.017097,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1747.0,
+      "end_ms": 4293456.970846,
+      "label": "S1 #68 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 4291709.970846,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1454.9998719999567,
+      "end_ms": 4294911.970718,
+      "label": "S1 #68 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 4293456.970846,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1.5821230001747608,
+      "end_ms": 4294925.929874,
+      "engine": null,
+      "label": "bash cd /scratch/work && grep -rn \"max_prefill_tokens",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 4294924.347751,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 2192.0,
+      "end_ms": 4297142.970782,
+      "label": "S1 #69 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 4294950.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 812.999936000444,
+      "end_ms": 4297955.970718,
+      "label": "S1 #69 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 4297142.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1.563404000364244,
+      "end_ms": 4297969.695886,
+      "engine": null,
+      "label": "bash cd /scratch/work && grep -rn \"max_prefill_tokens",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 4297968.132482,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 2219.0,
+      "end_ms": 4300213.970782,
+      "label": "S1 #70 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 4297994.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 14609.999936000444,
+      "end_ms": 4314823.970718,
+      "label": "S1 #70 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 4300213.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 3.6112900003790855,
+      "end_ms": 4314882.117819,
+      "engine": null,
+      "label": "bash cd /scratch/work && grep -n \"cur_rem_tokens\\|rem",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 4314878.506529,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 2059.0,
+      "end_ms": 4316953.970782,
+      "label": "S1 #71 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 4314894.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 409.999936000444,
+      "end_ms": 4317363.970718,
+      "label": "S1 #71 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 4316953.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 7.676152000203729,
+      "end_ms": 4317379.13475,
+      "engine": null,
+      "label": "bash cd /scratch/work && sed -n '2320,2400p' python/s",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 4317371.458598,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 2353.0,
+      "end_ms": 4319756.970718,
+      "label": "S1 #72 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 4317403.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 365.00012800004333,
+      "end_ms": 4320121.970846,
+      "label": "S1 #72 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 4319756.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1.0,
+      "end_ms": 4320134.694322,
+      "engine": null,
+      "label": "bash cd /scratch/work && sed -n '1400,1470p' python/s",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 4320133.694322,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 2063.0,
+      "end_ms": 4322223.97091,
+      "label": "S1 #73 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 4320160.97091,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1572.9997439999133,
+      "end_ms": 4323796.970654,
+      "label": "S1 #73 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 4322223.97091,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 5.093716999515891,
+      "end_ms": 4323809.309238,
+      "engine": null,
+      "label": "bash cd /scratch/work && sed -n '1330,1400p' python/s",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 4323804.215521,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 2194.0,
+      "end_ms": 4326031.970846,
+      "label": "S1 #74 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 4323837.970846,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 30562.999935999513,
+      "end_ms": 4356594.970782,
+      "label": "S1 #74 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 4326031.970846,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1.0,
+      "end_ms": 4356661.614569,
+      "engine": null,
+      "label": "bash cd /scratch/work && grep -rn \"remaining_window_t",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 4356660.614569,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 2738.0,
+      "end_ms": 4359405.970718,
+      "label": "S1 #75 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 4356667.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 507.00019199959934,
+      "end_ms": 4359912.97091,
+      "label": "S1 #75 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 4359405.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1.0,
+      "end_ms": 4359928.862235,
+      "engine": null,
+      "label": "bash cd /scratch/work && sed -n '185,215p' python/sgl",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 4359927.862235,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 2247.0,
+      "end_ms": 4362202.970718,
+      "label": "S1 #76 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 4359955.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 6781.0,
+      "end_ms": 4368983.970718,
+      "label": "S1 #76 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 4362202.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1.0,
+      "end_ms": 4369031.805183,
+      "engine": null,
+      "label": "bash cd /scratch/work && cat > ee_runtime.json <<'EOF",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 4369030.805183,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 2819.0,
+      "end_ms": 4371850.970718,
+      "label": "S1 #77 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 4369031.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 477.0,
+      "end_ms": 4372327.970718,
+      "label": "S1 #77 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 4371850.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 710.4883679999039,
+      "end_ms": 4373045.551845,
+      "engine": "b6c790a6271d154da859bd7aca3c939b91f125073d940934a9e57d1ccb7b3f25",
+      "label": "candidate_submit candidate_submit ee_runtime.json",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 4372335.063477,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1708.0,
+      "end_ms": 4374768.970654,
+      "label": "S1 #78 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 4373060.970654,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 491.0000640004873,
+      "end_ms": 4375259.970718,
+      "label": "S1 #78 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 4374768.970654,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 3.0959429992362857,
+      "end_ms": 4375274.149683,
+      "engine": null,
+      "label": "submit_job submit_job",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 4375271.05374,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 5296,
+      "end_ms": 4380599,
+      "engine": "b6c790a6271d154da859bd7aca3c939b91f125073d940934a9e57d1ccb7b3f25",
+      "evidence": "8bba32c4c6a7bdc580c6c5ad9002579a4156eb91f166cdee4cff94ca207c741a",
+      "label": "build b6c790a627",
+      "lane": "Worker Build",
+      "start_ms": 4375303,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 3112.0,
+      "end_ms": 4378417.970846,
+      "label": "S1 #79 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 4375305.970846,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 458.99980799946934,
+      "end_ms": 4378876.970654,
+      "label": "S1 #79 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 4378417.970846,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 2562.9740100000054,
+      "end_ms": 4381449.846469,
+      "engine": null,
+      "label": "job_wait job_wait",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 4378886.872459,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 1830.0,
+      "end_ms": 4383289.970718,
+      "label": "S1 #80 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 4381459.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1943.0001919995993,
+      "end_ms": 4385232.97091,
+      "label": "S1 #80 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 4383289.970718,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 5.159316999837756,
+      "end_ms": 4385278.805688,
+      "engine": null,
+      "label": "submit_job submit_job",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 4385273.646371,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 400337,
+      "end_ms": 4785617,
+      "engine": "b6c790a6271d154da859bd7aca3c939b91f125073d940934a9e57d1ccb7b3f25",
+      "evidence": "5468ee91f83eafe8cda28971237b81c75b3ef4a9af0e23b574502aca8e6f62ac",
+      "label": "quality b6c790a627",
+      "lane": "Worker Quality",
+      "start_ms": 4385280,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 2108.0,
+      "end_ms": 4387485.970846,
+      "label": "S1 #81 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 4385377.970846,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 509.99987199995667,
+      "end_ms": 4387995.970718,
+      "label": "S1 #81 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 4387485.970846,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 401769.1883160006,
+      "end_ms": 4789778.999536,
+      "engine": null,
+      "label": "job_wait job_wait",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 4388009.81122,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 2249.0,
+      "end_ms": 4792039.970782,
+      "label": "S1 #82 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 4789790.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1092.9998719999567,
+      "end_ms": 4793132.970654,
+      "label": "S1 #82 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 4792039.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 1.0,
+      "end_ms": 4793177.377384,
+      "engine": null,
+      "label": "submit_job submit_job",
+      "lane": "Pi Tools",
+      "segment": 1,
+      "start_ms": 4793176.377384,
+      "status": "ok"
+    },
+    {
+      "duration_ms": 2574.0,
+      "end_ms": 4795968.970782,
+      "label": "S1 #83 wait",
+      "lane": "Model TTFT",
+      "segment": 1,
+      "start_ms": 4793394.970782,
+      "status": "tool_calls"
+    },
+    {
+      "duration_ms": 398.999936000444,
+      "end_ms": 4796367.970718,
+      "label": "S1 #83 stream",
+      "lane": "Model Stream",
+      "segment": 1,
+      "start_ms": 4795968.970782,
+      "status": "tool_calls"
+    }
+  ],
+  "total_wall_ms": 4796367.970718
+}
