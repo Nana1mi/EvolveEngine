@@ -24,6 +24,8 @@ from .v3_session import Engine as SessionEngine
 SGLANG_REVISION = 'b2ce7f8811bc40fd0d67000030c22edbbe0f2a37'
 SGLANG_ARCHIVE_SHA256 = 'e3a71cd04d9513f47e25ffa91644b130b4b20adf0b21554a0b42a78b5433c4ae'
 ARCHIVE_ROOT = f'sglang-{SGLANG_REVISION}'
+FP8_SGLANG_REVISION = '94602c9c2b7cbdb8efd5c52802dac6a1c180089e'
+FP8_SGLANG_ARCHIVE_SHA256 = 'fcd78d64bcac43c5f31b0a99d7078540858b9c2f5c6782a484e3890c4dc07ae6'
 E0_OVERLAY_SHA256 = MappingProxyType({
     'apply_overlay.py': 'd29c7bac1f0f98f5557f0aa8a53020b61c4184fd2fac228b8ccb0c4c99edeb5b',
     'spark2_5_gguf.py': '61e02ae9838a79ee0165c3ff05eafb340f7148dcc3ba3f5b27907b52099957a3',
@@ -385,6 +387,21 @@ class SourceContract:
         return cls(files, modes=inventory.modes, links=inventory.links, directories=inventory.directories,
                    provenance={'revision': SGLANG_REVISION, 'archive_sha256': inventory.archive_sha256,
                                'target_precision': 'bf16', 'overlay': None}, **limits)
+
+    @classmethod
+    def acquire_spark26_fp8_e0(cls, archive_path, **limits):
+        """Inventory the native FP8 release source without applying research overlays."""
+        inventory = read_source_archive(
+            archive_path, expected_sha256=FP8_SGLANG_ARCHIVE_SHA256,
+            expected_root=f'sglang-{FP8_SGLANG_REVISION}',
+        )
+        files = dict(inventory.files)
+        fp8_loader = 'python/sglang/srt/layers/quantization/fp8.py'
+        _need(HELPER not in files and {LOADER, MODEL, fp8_loader} <= files.keys(),
+              'unexpected FP8 E0 archive inputs')
+        return cls(files, modes=inventory.modes, links=inventory.links, directories=inventory.directories,
+                   provenance={'revision': FP8_SGLANG_REVISION, 'archive_sha256': inventory.archive_sha256,
+                               'target_precision': 'fp8', 'overlay': None}, **limits)
 
     def _check_edit_path(self, path):
         _path(path)

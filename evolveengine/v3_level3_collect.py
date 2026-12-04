@@ -101,11 +101,18 @@ class TimingCollector:
                  input_plan=None, documents=None):
         self.host,self.service_spec,self.policy,self.variant = host,service_spec,policy,variant
         self.schedule = None
+        self.text_observer = 'observe_text_timing.py'
         need((input_plan is None) == (documents is None), 'timing input plan needs its verified corpus')
         files = {'observe_timing.py','timing.py'}
         if input_plan is not None:
-            obs_name = 'observe_workbuddy_timing.py' if (policy.workbuddy_sla and 'observe_workbuddy_timing.py' in observer_hashes) else 'observe_text_timing.py'
-            files.add(obs_name)
+            if 'sampling' in input_plan:
+                need(not policy.workbuddy_sla, 'FP8 timing requires its registered text observer')
+                files.add('observe_text_timing.py')  # shared SSE parser
+                self.text_observer = 'observe_fp8_timing.py'
+                policy = self.policy = replace(policy, streaming_progress=True)
+            elif policy.workbuddy_sla and 'observe_workbuddy_timing.py' in observer_hashes:
+                self.text_observer = 'observe_workbuddy_timing.py'
+            files.add(self.text_observer)
         self.files = pinned_files(observer_files,observer_hashes,files)
         plan = dict(scenes=policy.scenes,warm_waves=policy.warm_waves,timed_waves=policy.timed_waves,
                     observer_sha256=observer_hashes,score_rule=policy.score_rule or DEV_SCORE_RULE)
@@ -237,7 +244,7 @@ class TimingCollector:
                 policy=replace(policy,measure_input_lengths=length_map(inputs))
             staged['inputs.json'] = canonical(inputs) + b'\n'
             policy = replace(policy, measure_input_hashes=hashes, measure_pair=pair_index)
-            script = 'observe_workbuddy_timing.py' if 'observe_workbuddy_timing.py' in self.files else 'observe_text_timing.py'
+            script = self.text_observer
             extra = dict(pair_index=pair_index)
             if policy.natural_eos:
                 extra['timing_mode'] = 'natural_eos'
@@ -247,9 +254,10 @@ class TimingCollector:
         if extra:
             (operation/'timing-inputs.json').write_bytes(staged['inputs.json'])
         observer_options = {'model':True} if policy.chat_corpus_sha256 else {}
-        if policy.replay_protocol:
-            # Bound by the *registered* request shapes, not a candidate-reported output length.
-            observer_options['output_cap'] = 512*1024 + sum(len(inputs[s])*sum(8*k for _,k in shape)
+        if policy.replay_protocol or policy.streaming_progress:
+            bytes_per_token = 48 if policy.streaming_progress else 8
+            # Bound by the registered caps, including one progress event per token.
+            observer_options['output_cap'] = 512*1024 + sum(len(inputs[s])*sum(bytes_per_token*k for _,k in shape)
                                                             for s,shape in policy.scenes.items())
         raw = self.observer(service,observer_input,operation,deadline,script=script,**observer_options)
         policy,binding = identity(self.host,service,self.service_spec,operation,op,policy,deadline,self.variant)
@@ -276,7 +284,7 @@ class DockerObserver:
     def __call__(self, service, inputs, outputs, deadline, *, script, model=False, output_cap=512*1024,
                  on_first_line=None):
         need(',' not in str(inputs),'unsafe observer staging path')
-        need(script in ('observe_timing.py','observe_text_timing.py','observe_workbuddy_timing.py','observe_quality.py','observe_trajectory.py'),'not a registered trusted observer')
+        need(script in ('observe_timing.py','observe_text_timing.py','observe_workbuddy_timing.py','observe_fp8_timing.py','observe_quality.py','observe_trajectory.py'),'not a registered trusted observer')
         need(re.fullmatch('[0-9a-f]{64}',service.container_id),'invalid observer peer')
         namespace = 'container:'+service.container_id
         name = 'ee-l3-observer-'+token_hex(10)

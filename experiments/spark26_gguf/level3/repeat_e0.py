@@ -14,8 +14,8 @@ sys.path.insert(0,str(ROOT))
 
 from experiments.spark26_gguf.level3 import node_preflight as node, control_run, replay_e0
 from evolveengine.v3_level3_collect import write
-from evolveengine.v3_level3_deploy import BF16_WORKBUDDY_64K_V3, stage_deployment
-from evolveengine.v3_level3_evidence import file_sha256, validate_evidence
+from evolveengine.v3_level3_deploy import BF16_WORKBUDDY_64K_V3, FP8_256K, SAFETENSORS_FORMATS, stage_deployment
+from evolveengine.v3_level3_evidence import check_fp8_fixed_timing, file_sha256, validate_evidence
 from evolveengine.v3_level3_scoring import (
     CALIBRATION_PAIRS_V3, GUARDRAIL_KEYS, GUARDRAIL_KEYS_V3, WORKBUDDY_V2_PRIMARY_SCENES, WORKBUDDY_V2_REPLAY_SCENES,
     WORKBUDDY_V2_WEIGHTS, WORKBUDDY_V3_1_PLUS_VERSIONS, WORKBUDDY_V3_1_VERSION, WORKBUDDY_V3_VERSION, WORKBUDDY_V3_VERSIONS,
@@ -36,6 +36,22 @@ MAX_SCENE = 0.05
 def require(ok, reason):
     if not ok:
         raise ValueError(reason)
+
+
+def check_timing_pair(settings, plan, pair_index, arms):
+    first, second = arms
+    require(first['measurement_pair'] == second['measurement_pair'] == pair_index and
+            first['measurement_inputs_sha256'] == second['measurement_inputs_sha256'],
+            'E0 arms differ in timing requests')
+    if plan.get('timed_output_comparison') == 'fixed_work_stochastic':
+        require(settings.get('launch_profile') == FP8_256K and
+                'timing_mode' not in plan and 'chat_workload' not in plan,
+                'E0 arms lack the registered FP8 stochastic workload')
+        for arm in arms:
+            check_fp8_fixed_timing(arm, workload=settings['measure_workload_sha256'], pair=pair_index)
+    elif 'chat_workload' not in plan:
+        require(first['timed_outputs_sha256'] == second['timed_outputs_sha256'],
+                'E0 arms differ in timed outputs')
 
 
 def draft(settings, registration_pin, pair_path, pair_pin, *, build_registration=None, natural_eos=False,
@@ -76,6 +92,8 @@ def draft(settings, registration_pin, pair_path, pair_pin, *, build_registration
                 no_substitution_or_retries=True, max_total_node_ms=2*len(active_order)*settings['node_ms']['develop_measure'],
                 runner_sha256=file_sha256(Path(__file__).resolve()),wheel_restore_sha256=file_sha256(Path(replay_e0.__file__)),
                 holdout=False, paid_api_calls=0)
+    if settings.get('launch_profile') == FP8_256K and not natural_eos:
+        plan['timed_output_comparison'] = 'fixed_work_stochastic'
     if build_registration is not None:
         plan['build_registration'] = build_registration
         plan['max_total_node_ms'] += 2*settings['node_ms']['develop_quality']
@@ -322,11 +340,13 @@ def execute(root, settings, reg_pin, plan, pin):
                     summary.update(measurement_pair=verdict.data['measurement_pair'],
                                    measurement_inputs_sha256=verdict.data['measurement_inputs_sha256'],
                                    timed_outputs_sha256=verdict.data['timed_outputs_sha256'])
+                    if 'streaming_timing_workload_sha256' in verdict.data:
+                        summary['streaming_timing_workload_sha256'] = verdict.data['streaming_timing_workload_sha256']
+                    if 'timing_protocol' in verdict.data:
+                        summary['timing_protocol'] = verdict.data['timing_protocol']
                 out.append(summary)
         if 'timing_text' in settings:
-            require(out[0]['measurement_pair'] == out[1]['measurement_pair'] == i and
-                    out[0]['measurement_inputs_sha256'] == out[1]['measurement_inputs_sha256'] and
-                    (chat or out[0]['timed_outputs_sha256'] == out[1]['timed_outputs_sha256']), 'E0 arms differ in inputs or timed outputs')
+            check_timing_pair(settings, plan, i, out)
         if chat:
             first,second = witnesses
             require(first['service']!=second['service'] and first['run']!=second['run'] and
@@ -352,7 +372,6 @@ def execute(root, settings, reg_pin, plan, pin):
 def finalize_existing(existing_root, settings, reg_pin, plan, pin):
     """Revalidate already-collected hardware archives for plan['execution_order'] and seal result.json."""
     from dataclasses import replace
-    from evolveengine.v3_level3_source import SourceContract
     from evolveengine.v3_level3_workload import input_fingerprints, load_corpus
     from evolveengine.v3_level3_evidence import EvidencePolicy
 
@@ -373,9 +392,8 @@ def finalize_existing(existing_root, settings, reg_pin, plan, pin):
     import json as _json
     preflight = _json.loads((existing_root / 'preflight.json').read_bytes())
     calibration = _json.loads((existing_root / 'memory-calibration.json').read_bytes())
-    bf16_mode = settings.get('model_format') == 'bf16_safetensors'
-    contract = (SourceContract.acquire_spark26_bf16_e0(Path(settings['archive']))
-                if bf16_mode else SourceContract.acquire_spark26_e0(Path(settings['archive']), ROOT))
+    safetensors_mode = settings.get('model_format') in SAFETENSORS_FORMATS
+    contract = node.source_contract(settings)
     e0 = contract.from_args({'files': {}})
     prior, prior_pin = settings, reg_pin
     if prior_ref is not None:
@@ -387,8 +405,8 @@ def finalize_existing(existing_root, settings, reg_pin, plan, pin):
     wb = settings.get('launch_profile') in node.WORKBUDDY_PROFILES
     rule, timing = node.collector_pins(
         text_spec, eos_contract=eos_contract,
-        anchor_d3_sha256=settings.get('anchor_d3_sha256') if bf16_mode else None,
-        anchor_r1_sha256=settings.get('anchor_r1_sha256') if bf16_mode else None,
+        anchor_d3_sha256=settings.get('anchor_d3_sha256') if safetensors_mode else None,
+        anchor_r1_sha256=settings.get('anchor_r1_sha256') if safetensors_mode else None,
         launch_profile=settings.get('launch_profile'),
         anchor_long_ctx_sha256=settings.get('anchor_long_ctx_sha256'),
         long_ctx_cases_sha256=settings.get('long_ctx_cases_sha256'),
@@ -404,11 +422,14 @@ def finalize_existing(existing_root, settings, reg_pin, plan, pin):
         timing['scenes'], timing['warm_waves'], timing['timed_waves'],
         node.MEMORY_STAGES, node.E0_MEMORY_GUARD_BYTES, ('not-invoked',),
         counter_names=('not-invoked',), origin='hardware_collection', memory_source=calibration['source'],
-        score_rule=timing['score_rule'] if wb else None, workbuddy_sla=wb, workbuddy_v2=wb_v2,
+        score_rule=timing['score_rule'] if wb or settings.get('launch_profile') == FP8_256K else None,
+        workbuddy_sla=wb, workbuddy_v2=wb_v2,
         scene_warm_waves=timing.get('scene_warm_waves'), scene_timed_waves=timing.get('scene_timed_waves'),
     )
     from evolveengine.v3_level3_collect import TimingCollector
-    tc = TimingCollector(None, None, base_pol, node.WORKBUDDY_TIMING if wb else node.TEXT_TIMING,
+    obs_files = (node.WORKBUDDY_TIMING if wb else node.FP8_TIMING
+                 if settings.get('launch_profile') == FP8_256K else node.TEXT_TIMING)
+    tc = TimingCollector(None, None, base_pol, obs_files,
                          timing['observer_sha256'], input_plan=timing.get('input_plan'), documents=corpus)
     timing_mode = {}
     if natural_eos:
@@ -471,12 +492,13 @@ def finalize_existing(existing_root, settings, reg_pin, plan, pin):
                     measurement_inputs_sha256=verdict.data['measurement_inputs_sha256'],
                     timed_outputs_sha256=verdict.data['timed_outputs_sha256'],
                 )
+                if 'streaming_timing_workload_sha256' in verdict.data:
+                    summary['streaming_timing_workload_sha256'] = verdict.data['streaming_timing_workload_sha256']
+                if 'timing_protocol' in verdict.data:
+                    summary['timing_protocol'] = verdict.data['timing_protocol']
             out.append(summary)
         if 'timing_text' in settings:
-            require(out[0]['measurement_pair'] == out[1]['measurement_pair'] == i
-                    and out[0]['measurement_inputs_sha256'] == out[1]['measurement_inputs_sha256']
-                    and (chat or out[0]['timed_outputs_sha256'] == out[1]['timed_outputs_sha256']),
-                    'E0 arms differ in inputs or timed outputs')
+            check_timing_pair(settings, plan, i, out)
         if chat:
             first, second = witnesses
             require(first['service'] != second['service'] and first['run'] != second['run']

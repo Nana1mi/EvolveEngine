@@ -21,9 +21,9 @@ from evolveengine.v3_harness import canonical, digest
 from evolveengine.v3_level3_build import BuildReceipt, BuildRequest, FileHash, verify_artifacts
 from evolveengine.v3_level3_collect import write
 from evolveengine.v3_level3_deploy import (
-    BF16_WORKBUDDY_64K, BF16_WORKBUDDY_64K_V2, BF16_WORKBUDDY_64K_V3, IMMEDIATE_GRAPH_WIRE, launch_args, stage_deployment,
+    BF16_WORKBUDDY_64K, BF16_WORKBUDDY_64K_V2, BF16_WORKBUDDY_64K_V3, FP8_256K, IMMEDIATE_GRAPH_WIRE, launch_args, stage_deployment,
 )
-from evolveengine.v3_level3_evidence import file_sha256, validate_evidence
+from evolveengine.v3_level3_evidence import check_fp8_fixed_timing, file_sha256, validate_evidence
 
 
 def restore_build(build_file, build_pin, *, contract, e0, backend, registration, registration_pin, arm='e0a'):
@@ -69,8 +69,10 @@ def restore_build(build_file, build_pin, *, contract, e0, backend, registration,
 
 def check_build_compatibility(registration, build_settings):
     unchanged = ('archive','build_image','build_image_id','limits','native_backend_sha256','boot_id','gpu_uuid','lock')
-    reg_gb10 = bool(registration.get('bf16_gb10') or registration.get('launch_profile') == BF16_WORKBUDDY_64K_V3)
-    bld_gb10 = bool(build_settings.get('bf16_gb10') or build_settings.get('launch_profile') == BF16_WORKBUDDY_64K_V3)
+    reg_gb10, bld_gb10 = map(node.native_sm100, (registration, build_settings))
+    if FP8_256K in (registration.get('launch_profile'), build_settings.get('launch_profile')):
+        node.need(registration.get('model_format') == build_settings.get('model_format'),
+                  'FP8 replay requires a build from the same source contract')
     node.need(all(registration[key] == build_settings[key] for key in unchanged) and reg_gb10 == bld_gb10,
               'replay may change observation/launch profile but requires the same registered build inputs')
 
@@ -135,6 +137,8 @@ def run(root, registration, registration_pin, build_file, build_pin, *, build_re
         observations[op] = asdict(verdict)
         print(op,verdict.status,flush=True)
         node.need(verdict.status==expect,'runtime observation incomplete; not a quality pass or score')
+        if op == 'develop_measure' and service.spec.launch_profile == FP8_256K and chat is None:
+            check_fp8_fixed_timing(verdict.data, workload=registration['measure_workload_sha256'], pair=0)
     logs = sorted((root/'service-diagnostics').glob('*.log'))
     stages = ('decode','prefill')
     captures = {phase: [p.name for p in logs if f'Capture target {phase} CUDA graph end.'.encode() in p.read_bytes()]

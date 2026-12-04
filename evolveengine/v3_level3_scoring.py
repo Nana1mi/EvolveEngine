@@ -1,8 +1,10 @@
 """Versioned business scoring for the interactive GB10 free exploration."""
 from math import exp, isfinite, log, sqrt
+import re
 from statistics import mean, median, stdev
 
 VERSION = 'interactive-tpot-v2'
+FP8_FIXED_VERSION = 'fp8-service-fixed-work-v1'
 NATURAL_VERSION = 'interactive-tpot-natural-eos-v3'
 CHAT_VERSION = 'interactive-tpot-thinking-chat-v4'
 WORKBUDDY_VERSION = 'workbuddy-agent-serving-v1'
@@ -321,9 +323,31 @@ def natural_policy(calibration_sha256, workload_sha256, envelope, *, chat_corpus
     return result
 
 
+def fp8_fixed_policy(calibration_sha256, workload_sha256, envelope, sampling_policy_sha256):
+    """Score 20-lane common-window throughput and retain all four scene floors."""
+    pins = (calibration_sha256, workload_sha256, sampling_policy_sha256)
+    if any(type(pin) is not str or not re.fullmatch(r'[0-9a-f]{64}', pin) for pin in pins):
+        raise ValueError('FP8 scoring requires pinned calibration, timing and sampling policies')
+    if (type(envelope) is not dict or envelope.keys() != WEIGHTS.keys()
+            or not all(type(v) in (int, float) and isfinite(v) and 0 < v <= 0.05 for v in envelope.values())):
+        raise ValueError('invalid FP8 calibration envelope')
+    return dict(policy(), version=FP8_FIXED_VERSION,
+                weight_percent={'W1': 0, 'W2': 0, 'W3': 0, 'W4': 100},
+                scene_log_envelope=dict(envelope),
+                scene_floors={k: max(0.97, exp(-v)) for k, v in envelope.items()},
+                e0_calibration_sha256=calibration_sha256,
+                timing_workload_sha256=workload_sha256,
+                sampling_policy_sha256=sampling_policy_sha256)
+
+
 def resolve_policy(scoring):
-    if scoring == VERSION:
+    if scoring == VERSION or (isinstance(scoring, dict) and scoring.get('version') == VERSION and scoring == policy()):
         return policy()
+    if isinstance(scoring, dict) and scoring.get('version') == FP8_FIXED_VERSION:
+        expected = fp8_fixed_policy(scoring.get('e0_calibration_sha256'), scoring.get('timing_workload_sha256'),
+                                    scoring.get('scene_log_envelope'), scoring.get('sampling_policy_sha256'))
+        if expected == scoring:
+            return expected
     if isinstance(scoring, dict) and scoring.get('version') in NATURAL_VERSIONS:
         expected = natural_policy(scoring['e0_calibration_sha256'], scoring['timing_workload_sha256'],
                                   scoring['scene_log_envelope'], chat_corpus=scoring.get('chat_corpus_sha256'),
@@ -416,6 +440,8 @@ def summarize_build(jobs, engine, build, scoring=VERSION, *, confirmation_policy
         primary_scenes = WORKBUDDY_V2_PRIMARY_SCENES
     elif registered['version'] == WORKBUDDY_VERSION:
         primary_scenes = ('W3', 'W4')
+    elif registered['version'] == FP8_FIXED_VERSION:
+        primary_scenes = ('W4',)
     else:
         primary_scenes = ('W1', 'W2')
     guardrail_floors = registered.get('guardrail_floors') or {}

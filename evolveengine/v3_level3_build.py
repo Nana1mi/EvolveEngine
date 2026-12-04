@@ -29,8 +29,13 @@ from uuid import uuid4
 from zipfile import BadZipFile, ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 
+from .v3_level3_source import FP8_SGLANG_ARCHIVE_SHA256, FP8_SGLANG_REVISION
+
+
 SGLANG_REVISION = 'b2ce7f8811bc40fd0d67000030c22edbbe0f2a37'
 SGLANG_ARCHIVE_SHA256 = 'e3a71cd04d9513f47e25ffa91644b130b4b20adf0b21554a0b42a78b5433c4ae'
+PINNED_SOURCES = frozenset({(SGLANG_REVISION, SGLANG_ARCHIVE_SHA256),
+                            (FP8_SGLANG_REVISION, FP8_SGLANG_ARCHIVE_SHA256)})
 SCHEMA = 'level3-native-build-v1'
 SHA = re.compile(r'[0-9a-f]{64}\Z')
 IMAGE = re.compile(r'(?:[a-z0-9][a-z0-9._/:\-]*@)?sha256:[0-9a-f]{64}\Z')
@@ -154,9 +159,8 @@ class BuildRequest:
     def from_contract(cls, contract, engine, *, mode='cold'):
         """Adapt the trusted Level 3 SourceContract; it revalidates the Engine ID."""
         provenance = contract.provenance
-        _need(provenance.get('revision') == SGLANG_REVISION
-              and provenance.get('archive_sha256') == SGLANG_ARCHIVE_SHA256,
-              'missing pinned historical source provenance')
+        _need((provenance.get('revision'), provenance.get('archive_sha256')) in PINNED_SOURCES,
+              'missing pinned source provenance')
         files, modes, dirs = contract.effective_tree(engine)
         assets_json = _json(getattr(engine, 'assets', {}))
         python_deps = tuple(getattr(engine, 'python_deps', ()))
@@ -166,8 +170,8 @@ class BuildRequest:
 
     def __post_init__(self):
         _need(_is_sha(self.candidate_id), 'candidate ID must be lowercase SHA-256')
-        _need(self.revision == SGLANG_REVISION and self.archive_sha256 == SGLANG_ARCHIVE_SHA256,
-              'source must come from the pinned historical SGLang archive contract')
+        _need((self.revision, self.archive_sha256) in PINNED_SOURCES,
+              'source must come from a pinned historical or FP8 SGLang archive contract')
         _need(isinstance(self.mode, str) and self.mode in MODES, 'unregistered Native build mode')
         _need(type(self.build_args_json) is bytes and len(self.build_args_json) <= 2048,
               'expected bounded structured build parameters')
@@ -854,6 +858,8 @@ class NativeBuildBackend:
 
     def _source_identity(self, request, deadline):
         _need(request.files and set(request.files) == set(request.modes), 'require a complete source/mode manifest')
+        if request.revision == FP8_SGLANG_REVISION:
+            _need(self.bf16_gb10, 'FP8 E0 requires the native SM100 build')
         required = BF16_REQUIRED_SOURCE if self.bf16_gb10 else REQUIRED_SOURCE
         _need(required <= request.files.keys(), 'missing pinned AOT or Engine build inputs')
         _need(len(request.files) + len(request.directories) <= self.limits.files, 'source inventory exceeds count cap')

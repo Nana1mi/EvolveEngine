@@ -370,3 +370,40 @@ class EngineeringAdmissionTests(TestCase):
             (root/'develop_measure/develop_measure/receipt.json').write_bytes(b'altered')
             with self.assertRaisesRegex(ValueError,'differs'):
                 engineering_ceiling(settings, e0, source, controls)
+
+    def test_cannot_compare_fp8_scores_from_different_workloads(self):
+        from evolveengine.v3_level3_evidence import FP8_FIXED_TIMING
+
+        scenes = dict.fromkeys(('W1', 'W2', 'W3', 'W4'), 1)
+        engine = measure('a' * 64, scenes)
+        protocol = dict(timing_protocol=FP8_FIXED_TIMING, streaming_timing_workload_sha256='b' * 64)
+        reference = replace(engine, data=engine.data | protocol)
+        self.assertEqual(compare_dev(reference, reference)['scene_ratios'], scenes)
+        for changed in (engine, replace(reference, data=reference.data | {'streaming_timing_workload_sha256': 'c' * 64})):
+            with self.assertRaisesRegex(ValueError, 'different timing protocols'):
+                compare_dev(reference, changed)
+
+    def test_fp8_replay_uses_registered_workload_and_quality(self):
+        from experiments.spark26_gguf.level3.worker_stdio import fp8_replay_peak
+        from evolveengine.v3_level3_collect import QUALITY_CASES
+        from evolveengine.v3_level3_deploy import FP8_256K
+        from evolveengine.v3_level3_evidence import FP8_FIXED_TIMING
+
+        engine, workload = 'a' * 64, 'b' * 64
+        quality = dict(engine=engine, observed_peak_sample_bytes=5 << 30,
+                       case_outcomes=dict.fromkeys(QUALITY_CASES, 'pass'))
+        scenes = {name: {'dev_score': 1} for name in ('W1', 'W2', 'W3', 'W4')}
+        scenes['W4']['common_decode_toks_per_s'] = 1
+        measure = dict(engine=engine, profiler_enabled=False, measurement_pair=0,
+                       measurement_inputs_sha256='c' * 64, timed_outputs_sha256='d' * 64,
+                       timing_protocol=FP8_FIXED_TIMING, streaming_timing_workload_sha256=workload, scenes=scenes)
+        replay = dict(kind='trusted_engineering_replay_not_E0_E0_pair', profile=FP8_256K, engine=engine,
+                      verdicts=dict(develop_quality=dict(status='valid', data=quality),
+                                    develop_measure=dict(status='observed', data=measure)))
+        self.assertEqual(fp8_replay_peak(replay, workload=workload, engine=engine, long_context=False), 5 << 30)
+        with self.assertRaisesRegex(ValueError, 'FP8 stochastic workload'):
+            fp8_replay_peak(replay, workload='e' * 64, engine=engine, long_context=False)
+        with self.assertRaisesRegex(ValueError, 'quality or timing evidence'):
+            fp8_replay_peak(replay, workload=workload, engine=engine, long_context=True)
+        with self.assertRaisesRegex(ValueError, 'registered engine or profile'):
+            fp8_replay_peak(replay, workload=workload, engine='e' * 64, long_context=False)

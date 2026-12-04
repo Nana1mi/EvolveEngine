@@ -226,8 +226,9 @@ def _read_tail_bytes(path: Path, max_bytes: int) -> bytes:
 
 
 class SamplingLane:
-    def __init__(self, worker, quality):
+    def __init__(self, worker, quality, *, fp8_inputs=None):
         self.worker, self.quality = worker, quality
+        self.fp8_inputs = fp8_inputs
         self.draws, self.records = {}, {}
         self.error_logs = {}
 
@@ -269,14 +270,19 @@ class SamplingLane:
         need(dep is not None, 'no calibrated E0 deployment'); self.draws[key] = None  # claim before I/O
         started = monotonic(); deadline = started + cap / 1000; root = w.root / ('sample-' + token_hex(12)); root.mkdir(mode=0o700)
         write(root / 'reserved.json', dict(engine=engine.digest, build=build.evidence, protocol=stats.VERSION, challenge=spec, cap_ms=cap))
-        stage_inputs(root / 'inputs', {'observe_quality.py': q.files['observe_quality.py'], 'numeric.py': q.files['numeric.py'],
-                     'sampling-only.json': canonical(dict(cases=stats.CASES, samples=stats.SAMPLES))})
+        script = 'observe_quality.py'
+        plan = canonical(dict(cases=stats.CASES, samples=stats.SAMPLES))
+        script_bytes = q.files[script]
         data = dict(protocol=stats.VERSION, challenge=dict(spec), deployment=dep.identity, observed_engine=dep.candidate)
+        if self.fp8_inputs is not None:
+            script = 'observe_fp8_sampling.py'
+            script_bytes, plan, data['sampling_policy_sha256'] = self.fp8_inputs
+        stage_inputs(root / 'inputs', {script: script_bytes, 'numeric.py': q.files['numeric.py'], 'sampling-only.json': plan})
         service_name = 'ee-l3-sample-' + token_hex(8)
         pending_error_log = None
         try:
             with w.exclusive(deadline), w.service.start(dep, service_name, deadline) as live:
-                q.observer(live, root / 'inputs', root, deadline, script='observe_quality.py', output_cap=4 << 20)
+                q.observer(live, root / 'inputs', root, deadline, script=script, output_cap=4 << 20)
                 policy, binding = identity(q.host, live, q.service_spec, root, 'develop_quality', q.policy, deadline, q.variant)
                 need(not _external_identity(binding, policy, root / 'external-identity.json'), 'sampling identity mismatch')
             try:

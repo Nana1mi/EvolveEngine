@@ -12,6 +12,7 @@ from time import monotonic, sleep
 
 from .journal import Journal
 from .v3_level3_artifacts import HarnessAssets, validate_artifact_query
+from .v3_level3_evidence import check_fp8_fixed_timing
 from .v3_harness import Lineage, Snapshot, canonical, digest, relative as harness_relative
 from .v3_level3_history import HistoricalArchive, is_archive_eligible
 from .v3_level3_holdout import register_review
@@ -94,7 +95,8 @@ def compare_dev(reference, candidate, *, replay_floors=None, scoring_version=Non
     need(reference.operation == candidate.operation == 'develop_measure'
          and reference.status == candidate.status == 'observed', 'comparison requires measured evidence')
     pair_keys = {'measurement_inputs_sha256', 'measurement_pair'}
-    for key in ('timing_mode','timing_workload_sha256','chat_corpus_sha256','replay_protocol'):
+    for key in ('timing_mode', 'timing_workload_sha256', 'chat_corpus_sha256', 'replay_protocol',
+                'timing_protocol', 'streaming_timing_workload_sha256'):
         need(reference.data.get(key) == candidate.data.get(key), 'comparison uses different timing protocols')
     if pair_keys & (reference.data.keys() | candidate.data.keys()):
         need(pair_keys <= reference.data.keys() & candidate.data.keys() and
@@ -341,7 +343,8 @@ class Run:
             need(1 in self.frozen_e0_references, 'frozen_e0_references must include pair 1')
         self.audit_source_cache = {}
         self.sample_screens = {}
-        self.tiered_sampling = bool((self.score_policy or {}).get('replay_audit_floors'))
+        self.tiered_sampling = (self.scoring == business.FP8_FIXED_VERSION or
+                                bool((self.score_policy or {}).get('replay_audit_floors')))
         self.audited_best_scores = {}
         self.recorded_best = None
         self.continuous = continuous
@@ -830,7 +833,7 @@ class Run:
             summary_jobs = [*self._frozen_job_rows(), *self.jobs] if self.frozen_e0_references else self.jobs
             p_sum = business.summarize_build(
                 summary_jobs, parent_id, parent_build,
-                self.score_policy if self.scoring in business.NATURAL_VERSIONS else self.scoring,
+                self.score_policy,
                 confirmation_policy=self.confirmation_policy,
             )
             parent_ws = p_sum.get('weighted_score')
@@ -1092,6 +1095,9 @@ class Run:
                     need(result.data.get('timing_mode') == 'natural_eos' and
                          result.data.get('timing_workload_sha256') == self.score_policy['timing_workload_sha256'],
                          'timing does not use the calibrated natural-EOS workload')
+                if self.scoring == business.FP8_FIXED_VERSION:
+                    check_fp8_fixed_timing(result.data, workload=self.score_policy['timing_workload_sha256'],
+                                           pair=timing_pair)
         except Exception as e:
             row['error'] = type(e).__name__
             self.worker_invalid = True
@@ -1130,7 +1136,8 @@ class Run:
                 self._event('development_timing_input_mismatch', engine=engine.digest,
                             reference=reference.evidence, candidate=result.evidence)
                 raise RuntimeError('Worker compared different timing requests')
-            if (reference is not None and self.scoring not in business.NATURAL_VERSIONS and
+            if (reference is not None and self.scoring not in business.NATURAL_VERSIONS
+                    and self.scoring != business.FP8_FIXED_VERSION and
                     result.data['timed_outputs_sha256'] != reference.data['timed_outputs_sha256']):
                 row['scoring_status'] = 'timed_output_mismatch'
                 self._event('development_timed_output_mismatch', engine=engine.digest,
@@ -1298,7 +1305,8 @@ class Run:
                     self._event('development_workload_drift', engine=engine.digest, candidate=trial.evidence,
                                 reference=base.evidence, output_work=comparison['output_work'])
                     return dict(status='workload_drift', evidence=trial.evidence, output_work=comparison['output_work'])
-            elif base.data['timed_outputs_sha256'] != trial.data['timed_outputs_sha256']:
+            elif (self.scoring != business.FP8_FIXED_VERSION and
+                  base.data['timed_outputs_sha256'] != trial.data['timed_outputs_sha256']):
                 candidate['scoring_status'] = 'timed_output_mismatch'
                 self.measurements.pop((engine.digest, trial.build), None)
                 self._event('development_timed_output_mismatch', engine=engine.digest,
@@ -1446,7 +1454,7 @@ class Run:
         build = self.builds.get(engine)
         summary_jobs = [*self._frozen_job_rows(), *self.jobs] if self.frozen_e0_references else self.jobs
         summary=business.summarize_build(summary_jobs, engine, build.evidence if build else '',
-                                         self.score_policy if self.scoring in business.NATURAL_VERSIONS else self.scoring,
+                                         self.score_policy,
                                          confirmation_policy=self.confirmation_policy)
         if self.weight_audit:
             summary['gain_status']=weights.PROVISIONAL
@@ -1508,6 +1516,11 @@ class Run:
                             report[diag_key]=data[diag_key]
                     self._event('milestone_sampling',engine=chosen.engine,build=chosen.build,milestone=mark,**report)
                     return report
+                if self.scoring == business.FP8_FIXED_VERSION:
+                    expected_engine = self.e0.digest if role == 'reference' else chosen.engine
+                    need(data.get('sampling_policy_sha256') == self.score_policy['sampling_policy_sha256']
+                         and data.get('observed_engine') == expected_engine,
+                         'sampling result uses a different FP8 sampling policy or engine')
                 if role=='reference': reference=obs['evidence']
                 else:
                     need(data['reference']==reference and data['decision'] in ('pass','inconclusive','different'),
@@ -1540,8 +1553,7 @@ class Run:
         summary_jobs = [*self._frozen_job_rows(), *self.jobs] if self.frozen_e0_references else self.jobs
         for (engine, build), quality in self.qualified_builds.items():
             if self.weight_rejected(engine,build) or self.sampling_rejected(engine): continue
-            summary = business.summarize_build(summary_jobs, engine, build, self.score_policy
-                                               if self.scoring in business.NATURAL_VERSIONS else self.scoring,
+            summary = business.summarize_build(summary_jobs, engine, build, self.score_policy,
                                                confirmation_policy=self.confirmation_policy)
             if summary['eligible_for_delivery']:
                 eligible.append((summary['weighted_score'], engine, build, quality.quality))
@@ -1958,6 +1970,8 @@ class Run:
         return candidate if candidate.is_dir() else None
 
     def _rpc(self, op, args, segment, parent, *, cancelled=None):
+        if self.scoring == business.FP8_FIXED_VERSION and op in {'dependency_fetch', 'asset_fetch'}:
+            raise ValueError('External assets are disabled for the offline FP8 evaluation domain')
         if op == 'dependency_fetch':
             need(self.continuous and set(args) == {'name','version'}, 'pinned npm dependencies require objective mode')
             from .v3_level3_dependencies import fetch
@@ -2611,7 +2625,8 @@ def explore(output, contract, worker, launcher, lease_factory, runtime, prompt, 
     deadline = None if limits.wall_ms is None else started + limits.wall_ms/1000
     need((node_ms is None) == (calls is None) == (deadline is None), 'inconsistent cumulative resource policy')
     need(not continuous or deadline is None and isinstance(scoring, dict) and
-         scoring.get('version') in business.NATURAL_VERSIONS, 'continuous exploration requires metered natural EOS')
+         scoring.get('version') in (business.NATURAL_VERSIONS | {business.FP8_FIXED_VERSION}),
+         'continuous exploration requires metered service scoring')
     need(seed_engine is None or scoring and bootstrap_measure and paired_timing, 'seed candidate requires paired engineering scoring')
     need(resume is None or seed_engine is not None, 'portable resume requires a seed engine')
     resolved_conf_policy = conf_policy.resolve_confirmation_policy(confirmation_policy)
@@ -2627,8 +2642,8 @@ def explore(output, contract, worker, launcher, lease_factory, runtime, prompt, 
         if hpath not in seen_history and is_archive_eligible(hpath):
             seen_history.add(hpath)
             merged_history_roots.append(hpath)
-    if holdout_review is not None:
-        # Sealed/holdout runs must never chain external engineering archives.
+    if holdout_review is not None or (isinstance(scoring, dict) and scoring.get('version') == business.FP8_FIXED_VERSION):
+        # Keep archival roots outside both sealed and fresh FP8 runs.
         merged_history_roots = []
     if merged_history_roots:
         (output/'history-chain.json').write_bytes(canonical(dict(

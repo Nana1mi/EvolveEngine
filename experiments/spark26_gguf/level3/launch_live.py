@@ -19,12 +19,13 @@ from urllib.error import HTTPError
 # Reuse the pinned relay, tokenizer and profile exercised with real Pi.
 from pi_runtime import PACKAGE_LOCK, ROOT, PI, active_pi_images, cfg, profile_and_runtime
 from render_timeline import execution_timeline, render
-from repeat_e0 import summarize
-from worker_stdio import ENGINEERING_EXPLORATION, NATIVE_DEVELOPMENT, SCHEMA as WORKER_SCHEMA, graph_replay_peak
+from repeat_e0 import ORDER as REPEAT_ORDER, check_timing_pair, summarize
+from worker_stdio import ENGINEERING_EXPLORATION, NATIVE_DEVELOPMENT, SCHEMA as WORKER_SCHEMA, fp8_replay_peak, graph_replay_peak
 from evolveengine import v3_level3_weight_audit as weights
 from evolveengine.deepseek import Provider
 from evolveengine.journal import Journal
 from evolveengine.v3_harness import Snapshot, canonical, digest
+from evolveengine.v3_level3_deploy import FP8_256K, FP8_SAFETENSORS
 from evolveengine.v3_level3_delivery import NOTICE_DIR, NOTICE_FILES, export_delivery
 from evolveengine.v3_level3_guest import RPC, sandbox
 from evolveengine.v3_level3_history import discover_ancestor_runs
@@ -40,6 +41,7 @@ from evolveengine.v3_runner import RUNNER_FILES, need
 
 HERE = Path(__file__).resolve().parent
 SCHEMA = 'spark26-level3-live-admission-v1'
+FP8_OFFLINE_RESEARCH = 'offline_e0_only'
 REVIEWED_SCOPE = 'one_exploration_not_w_or_b0_b2'
 ENGINEERING_SCOPE = 'one_engineering_exploration_without_holdout'
 ENGINEERING_CONFIG = HERE/'objective-exploration.json'
@@ -56,6 +58,7 @@ def system_for(config):
     if config.get('policy') != 'objective_v1':
         return SYSTEM
     _w = (config.get('registered_scoring') or {}).get('weight_percent') or business.weights_for(config.get('scoring'))
+    is_fp8 = config.get('scoring') == business.FP8_FIXED_VERSION
     is_wb_v3 = config.get('scoring') in business.WORKBUDDY_V3_VERSIONS
     is_wb_v3_1 = config.get('scoring') in business.WORKBUDDY_V3_1_PLUS_VERSIONS
     if is_wb_v3:
@@ -88,6 +91,13 @@ def system_for(config):
             f"Optimize WorkBuddy agent serving. The weighted geometric mean gives W1 single-request decode {_w['W1']}%, "
             f"W2 long-context cold TTFT {_w['W2']}%, W3 multi-session hot-prefix decode {_w['W3']}%, "
             f"W4 mixed hot-decode + cold-prefill serving {_w['W4']}%. "
+        )
+    elif is_fp8:
+        _scene_summary = (
+            "W4 is the only ranking metric. It measures aggregate output tokens per second in the common "
+            "decode window across 20 concurrent requests of 12,288 input tokens and 128 generated tokens. "
+            "That window starts when the last request begins streaming and ends when the first request "
+            "finishes streaming. W1–W3 must pass their registered non-regression floors. "
         )
     else:
         _scene_summary = (
@@ -129,6 +139,14 @@ def system_for(config):
         'quality and repeat the matched confirmation with the clean build. '
         'facts lists the calibrated per-scene floors and current best eligible build.'
     )
+    if is_fp8:
+        _eval_guide = _eval_guide.replace(
+            'Read all four ratios and raw milliseconds per output token.',
+            'Read all four scene ratios, plus full-wave and per-request timing diagnostics.'
+        ).replace(
+            'for repeated matched pairs in alternating order.',
+            f'for at least {business.MIN_PAIRS} matched pairs in alternating order.'
+        )
     prompt = SYSTEM.replace(
         'one UTF-8 Python script (24 KiB maximum) against a verified build for at most 180 seconds',
         'a UTF-8 Python script against a verified build within its registered job lease').replace(
@@ -302,6 +320,16 @@ def system_for(config):
         prompt += ('\nFor a Node dependency, call dependency_fetch {name,version}. Add {name,version,identity} entries to '
                    'deps/npm-lock.json in the Harness, including explicit transitive dependencies. The next segment '
                    'receives a read-only node_modules reconstructed from pinned public tarballs. Package install scripts do not run.')
+    if is_fp8:
+        prompt = (prompt
+            .replace('Spark-X2.6-1.7B GGUF Q8_0', 'the registered Spark-X2.6-1.7B FP8 safetensors checkpoint')
+            .replace('Raw timings with mismatched greedy outputs cannot qualify for scoring.',
+                     'Preserve the pinned FP8 target weights and registered sampler. Fixed-work timing pairs '
+                     'use identical inputs, output budgets, and sampling settings. Each arm records its own '
+                     'sampled outputs. Nomination requires a certified build and the independent sampling quality check.')
+            .replace('across all prior and current runs/segments', 'across earlier and current segments of this run'))
+        prompt += ('\n\nStart this run from the original FP8 E0 and empty H0, with fresh Memory, History and Research. '
+                   'External research is disabled for this protocol. Use facts to inspect the registered workload, floors, and available operations.')
     if config.get('weight_audit') == weights.BF16_POLICY:
         prompt = prompt.replace('Spark-X2.6-1.7B GGUF Q8_0', 'Spark-X2.6-1.7B BF16')
         prompt = prompt.replace('quantized residency', 'BF16 weight contract')
@@ -371,10 +399,10 @@ def controller_pins():
                'v3_level3_evidence.py', 'v3_level3_gb10.py', 'v3_level3_worker.py',
                'v3_level3_guest.py', 'v3_level3_history.py', 'v3_level3_holdout.py', 'v3_level3_inherit.py', 'v3_level3_lifecycle.py', 'v3_level3_policy.py', 'v3_level3_research.py',
                'v3_level3_web_research.py',
-               'v3_level3_run.py', 'v3_level3_sampling.py', 'v3_level3_trace.py', 'v3_level3_trajectory.py', 'v3_level3_trajectory_lane.py', 'v3_level3_startup.py', 'v3_level3_scoring.py', 'v3_level3_source.py', 'v3_level3_upload.py', 'v3_level3_worker_ssh.py',
+               'v3_level3_run.py', 'v3_level3_sampling.py', 'v3_level3_sampling_lane.py', 'v3_level3_trace.py', 'v3_level3_trajectory.py', 'v3_level3_trajectory_lane.py', 'v3_level3_startup.py', 'v3_level3_scoring.py', 'v3_level3_source.py', 'v3_level3_upload.py', 'v3_level3_worker_ssh.py',
                'v3_level3_worker_channel.py', 'v3_level3_worker_spool.py', 'v3_level3_workload.py')
     drivers = (Path(__file__).resolve(), HERE/'pi_runtime.py', HERE/'node_preflight.py', HERE/'worker_stdio.py', HERE/'render_timeline.py',
-               HERE/'repeat_e0.py', HERE/'replay_e0.py', HERE/'profile_control.py', HERE/'stage_chat_timing.py', HERE/'intake_public_chat.py',
+               HERE/'repeat_e0.py', HERE/'replay_e0.py', HERE/'observe_fp8_sampling.py', HERE/'profile_control.py', HERE/'stage_chat_timing.py', HERE/'intake_public_chat.py',
                Path(cfg.__file__), Path(cfg.narrow.__file__),
                Path(cfg.p3.__file__), cfg.p3.HERE/'verify_common.py', cfg.p3.SMOKE/'profile.json', PACKAGE_LOCK)
     split_paths = tuple(HERE/name for name in ('bf16_controls.py','live_split_quality.py','qualify_split_worker.py','late_trajectory.py',
@@ -436,6 +464,85 @@ def checked_repeatability(noise, *, scoring_version=None):
          'E0 repeatability summary does not match its stable raw receipts')
     # Use the local recomputation for policy; the allowance is not added to thresholds.
     return measured
+
+
+FP8_WITNESSES = frozenset({'fp8_registration', 'fp8_e0_replay', 'fp8_cold_baseline',
+                          'fp8_repeatability', 'fp8_sampling_policy'})
+
+
+def fp8_admission(evidence, lease):
+    """Bind the controller to the same cold-built E0, replay and sampler as the Worker."""
+    from evolveengine.v3_level3_sampling import fp8_plan
+    from experiments.spark26_gguf.level3.control_run import PAIR_KIND
+    from experiments.spark26_gguf.level3.observe_fp8_timing import checked_sampling
+
+    controls = lease['controls']
+    need(type(evidence) is dict and evidence.keys() == FP8_WITNESSES and type(controls) is dict
+         and controls.keys() == {'replay', 'replay_sha256', 'fp8_sampling_policy'},
+         'FP8 admission requires fresh registration, replay, cold baseline, repeatability and sampling')
+    reg_ref, replay_ref, cold_ref, repeat_ref, sample_ref = (evidence[k] for k in
+        ('fp8_registration', 'fp8_e0_replay', 'fp8_cold_baseline', 'fp8_repeatability', 'fp8_sampling_policy'))
+    need(reg_ref['sha256'] == lease['baseline_sha256'] and replay_ref['sha256'] == controls['replay_sha256']
+         and sample_ref['sha256'] == controls['fp8_sampling_policy']['sha256'],
+         'FP8 controller and Worker registration differ')
+    settings = json.loads(pinned(reg_ref, cap=1 << 20))
+    need(settings.get('launch_profile') == FP8_256K and settings.get('model_format') == FP8_SAFETENSORS,
+         'FP8 admission requires the pinned safetensors deployment')
+    fp8_plan(json.loads(pinned(sample_ref)), checked_sampling(settings['timing_text']['sampling']))
+    replay = json.loads(pinned(replay_ref))
+    engine, workload = replay['engine'], settings['measure_workload_sha256']
+    fp8_replay_peak(replay, workload=workload, engine=engine, long_context='anchor_long_ctx' in settings)
+
+    baseline = json.loads(pinned(cold_ref))
+    noise = json.loads(pinned(repeat_ref))
+    pairs = noise['receipts']
+    need(baseline.get('kind') == PAIR_KIND and baseline.get('engine') == engine
+         and len(baseline.get('receipts', ())) == 6 and len(set(baseline['receipts'])) == 6
+         and noise.get('registration_sha256') == reg_ref['sha256'] and noise.get('timing_workload_sha256') == workload
+         and 'timing_mode' not in noise and len(pairs) == business.MIN_PAIRS,
+         'FP8 repeatability requires two independent cold builds and six same-workload pairs')
+    repeat_dir = Path(repeat_ref['path']).parent
+    noise_plan = json.loads((repeat_dir / 'noise-plan.json').read_bytes())
+    spec = noise_plan['plan']
+    plan_sha = digest(canonical(spec) + b'\n')
+    need(plan_sha == noise_plan['sha256'] == noise['plan_sha256']
+         and spec.get('baseline_sha256') == cold_ref['sha256'] and spec.get('registration_sha256') == reg_ref['sha256']
+         and spec.get('execution_order') == [list(arms) for arms in REPEAT_ORDER]
+         and 'build_registration' not in spec and spec.get('timed_output_comparison') == 'fixed_work_stochastic',
+         'FP8 timing calibration does not bind the current cold baseline and workload')
+    deployments = {}
+    for offset, arm in enumerate(('e0a', 'e0b')):
+        pin = spec['build_quality_measure_pins'][arm]['develop_build']
+        raw = pinned(dict(path=str(Path(cold_ref['path']).with_name(f'{arm}-develop_build.json')), sha256=pin))
+        build = json.loads(raw)
+        need(build['engine'] == engine and build['evidence'] == baseline['receipts'][offset * 3]
+             and build['operation'] == 'develop_build' and build['status'] == 'built'
+             and build['data']['build_mode'] == 'independent_cold', 'invalid cold E0 build receipt')
+        q_pin = spec['build_quality_measure_pins'][arm]['develop_quality']
+        quality = json.loads(pinned(dict(path=str(Path(cold_ref['path']).with_name(f'{arm}-develop_quality.json')), sha256=q_pin)))
+        need(quality['engine'] == engine and quality['build'] == build['evidence']
+             and quality['evidence'] == baseline['receipts'][offset * 3 + 1]
+             and quality['operation'] == 'develop_quality' and quality['status'] == 'valid',
+             'cold E0 build lacks independent quality acceptance')
+        deployments[arm] = build['data']['deployment']
+    inputs = set()
+    for idx, (pair, order) in enumerate(zip(pairs, REPEAT_ORDER), 1):
+        need(tuple(row['arm'] for row in pair) == order, 'FP8 calibration order differs')
+        check_timing_pair(settings, spec, idx, pair)
+        inputs.add(pair[0]['measurement_inputs_sha256'])
+        for row in pair:
+            arm = row['arm']
+            record = json.loads(pinned(dict(path=str(repeat_dir / f'pair-{idx}-{arm}.json'), sha256=row['receipt'])))
+            measurement = record['result']
+            need(record['arm'] == arm and record['engine'] == engine and record['deployment'] == deployments[arm]
+                 and record['node_ms'] == row['node_ms']
+                 and measurement['status'] == 'observed' and measurement['data']['engine'] == engine
+                 and record['observation_sha256'] == measurement['data']['receipt_id']
+                 and all(measurement['data'].get(k) == v for k, v in row.items() if k not in ('arm', 'receipt', 'node_ms')),
+                 'FP8 calibration timing differs from its archived receipt')
+    need(len(inputs) == business.MIN_PAIRS, 'FP8 calibration repeats the same request draw')
+    envelope = checked_repeatability(noise)['descriptive_log_envelope']['scenes']
+    return engine, business.fp8_fixed_policy(repeat_ref['sha256'], workload, envelope, sample_ref['sha256'])
 
 
 def load_frozen_e0_references(noise_ref, noise, *, expected_engine=None, scoring_version=None):
@@ -510,7 +617,19 @@ def audit(approval, *, config_path=None):
          and CORE | {'develop_diagnostic'} <= set(lease['max_per_op']) <= CORE | {'develop_diagnostic','develop_profile'}
          and all(type(v) is int and v > 0 for v in lease['max_per_op'].values()),
          'Worker lease lacks the supported development operations')
-    if engineering:
+    config_path = config_path or (ENGINEERING_CONFIG if engineering else cfg.CONFIG)
+    raw_config = pinned(dict(path=str(config_path.resolve()), sha256=plan['config_sha256']), cap=16 << 10)
+    decoded = json.loads(raw_config)
+    fp8_mode = decoded.get('scoring') == business.FP8_FIXED_VERSION
+    if fp8_mode:
+        need(engineering and plan['holdout'] is None and 'seed_candidate' not in plan
+             and 'protocol_change_notice' not in plan and decoded.get('inherit_prior_evidence', False) is False
+             and plan['corpus_sha256'] is None and decoded.get('research') == FP8_OFFLINE_RESEARCH
+             and lease['engine_scope'] == ENGINEERING_EXPLORATION,
+             'FP8 entry requires fresh E0/H0 and a fresh research index')
+        decoded['fp8_e0_engine'], decoded['registered_scoring'] = fp8_admission(plan['evidence'], lease)
+        holdout = None
+    elif engineering:
         evidence = plan['evidence']
         need(plan['holdout'] is None and type(evidence) is dict and
              {'graph_e0_replay'} <= set(evidence) <= {'graph_e0_replay','natural_repeatability','development_controls','split_quality_registration','split_quality_controls'}
@@ -525,9 +644,6 @@ def audit(approval, *, config_path=None):
         need(lease['engine_scope'] == NATIVE_DEVELOPMENT and lease['baseline_sha256'] == reference_pin
              and lease['controls']['result_sha256'] == controls_pin,
              'Worker is not bound to the accepted Native controls and repeatability registration')
-    config_path = config_path or (ENGINEERING_CONFIG if engineering else cfg.CONFIG)
-    raw_config = pinned(dict(path=str(config_path.resolve()), sha256=plan['config_sha256']), cap=16 << 10)
-    decoded = json.loads(raw_config)
     objective = decoded.get('policy') == 'objective_v1'
     open_research = objective and decoded.get('research') == OPEN_RESEARCH
     natural = objective and decoded.get('scoring') in business.NATURAL_VERSIONS
@@ -608,7 +724,7 @@ def audit(approval, *, config_path=None):
         need('split_quality' not in (lease.get('controls') or {}),'split quality is registered only for thinking-chat development')
     need(plan['allowed_resources'] == dict(server='spark-c3bc', paid_deepseek=True, paid_research=open_research,
          formal_w=False, holdout_disclosure=False), 'missing scoped resource authorization')
-    need((plan['corpus_sha256'] is None and open_research) or
+    need((plan['corpus_sha256'] is None and (open_research or fp8_mode)) or
          (type(plan['corpus_sha256']) is str and len(plan['corpus_sha256']) == 64), 'invalid optional corpus identity')
     need(('develop_profile' in lease['max_per_op']) == natural, 'unexpected profiler lane')
     if natural:
@@ -640,7 +756,7 @@ def audit(approval, *, config_path=None):
          'weight observation mode is restricted to engineering chat exploration')
     if objective:
         from evolveengine import v3_level3_policy as conf_policy
-        need(decoded.get('scoring') in (business.NATURAL_VERSIONS | {business.VERSION}), 'missing registered TPOT business policy')
+        need(decoded.get('scoring') in (business.NATURAL_VERSIONS | {business.VERSION, business.FP8_FIXED_VERSION}), 'missing registered business policy')
         decoded['registered_confirmation_policy'] = conf_policy.resolve_confirmation_policy(decoded.get('confirmation_policy'))
         if 'inherit_prior_evidence' in decoded:
             need(type(decoded['inherit_prior_evidence']) is bool, 'inherit_prior_evidence must be boolean')
@@ -689,7 +805,7 @@ def audit(approval, *, config_path=None):
                 scene_precision_targets=measured.get('scene_precision_targets'),
                 guardrail_envelope=measured.get('guardrail_log_envelope'),
             )
-        else:
+        elif not fp8_mode:
             noise = (HERE/'evidence'/'independent-repeatability-result-20261125.json').read_bytes()
             need(digest(noise) == business.CALIBRATION and
                  json.loads(noise)['descriptive_log_envelope']['scenes'] == business.LOG_ENVELOPE,
@@ -1042,9 +1158,13 @@ def execute(output, approval, archive, tokenizer, corpus_path, credential, *, co
     provider = Provider('https://api.deepseek.com', 'deepseek-flash', 'DEEPSEEK_API_KEY', 'DeepSeek-V4.1-Flash-1017',
                         limits.per_turn_output, fingerprint=cfg.narrow.FINGERPRINT)
     check_provider_balance(provider)
-    contract = (SourceContract.acquire_spark26_bf16_e0(archive)
-                if config.get('weight_audit') == weights.BF16_POLICY
-                else SourceContract.acquire_spark26_e0(archive, ROOT))
+    if config.get('scoring') == business.FP8_FIXED_VERSION:
+        contract = SourceContract.acquire_spark26_fp8_e0(archive)
+        need(contract.from_args({'files': {}}).digest == config['fp8_e0_engine'], 'FP8 archive differs from the admitted E0')
+    elif config.get('weight_audit') == weights.BF16_POLICY:
+        contract = SourceContract.acquire_spark26_bf16_e0(archive)
+    else:
+        contract = SourceContract.acquire_spark26_e0(archive, ROOT)
     seed, resume = load_seed(plan.get('seed_candidate'), contract, runtime)
     counter = cfg.narrow.PublicPromptCounter(tokenizer)
     need((corpus_path is not None) == (plan['corpus_sha256'] is not None), 'optional corpus differs from authorization')

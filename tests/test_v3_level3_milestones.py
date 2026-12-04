@@ -35,7 +35,7 @@ class MilestoneTests(TestCase):
         self.assertEqual(scoring.resolve_policy(policy),policy)
 
     def test_milestone_claims_at_most_two_looks_and_final_draws_are_fresh(self):
-        run=Run.__new__(Run);run.tiered_sampling=True;run.engines={'e':'engine'};run.sample_screens={};seq=[]
+        run=Run.__new__(Run);run.scoring=None;run.tiered_sampling=True;run.engines={'e':'engine'};run.sample_screens={};seq=[]
         decisions=iter(['inconclusive','pass','different']);run._event=lambda *a,**kw:None
         def draw(op,engine,sample,sample_build):
             seq.append((sample['milestone'],sample['stage'],sample['role'],sample_build));i=len(seq)

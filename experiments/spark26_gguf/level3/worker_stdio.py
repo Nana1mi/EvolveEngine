@@ -30,9 +30,9 @@ from evolveengine.v3_level3_weight_audit import POLICIES as WEIGHT_AUDITS, POLIC
 from evolveengine.v3_level3_artifacts import DevelopmentArtifacts
 from evolveengine.v3_level3_assets import WorkerAssetStore
 from evolveengine.v3_level3_worker import NativeWorker, ObservationUnavailable, WorkerResult
-from evolveengine.v3_level3_collect import QUALITY_CASES, stage_inputs
-from evolveengine.v3_level3_deploy import BF16_WORKBUDDY_64K_V3, GRAPH_PROFILES, stage_deployment
-from evolveengine.v3_level3_evidence import file_sha256
+from evolveengine.v3_level3_collect import LONG_CTX_CASE, QUALITY_CASES, stage_inputs
+from evolveengine.v3_level3_deploy import BF16_WORKBUDDY_64K_V3, FP8_256K, GRAPH_PROFILES, stage_deployment
+from evolveengine.v3_level3_evidence import check_fp8_fixed_timing, file_sha256
 from evolveengine.v3_level3_run import SCENES
 from evolveengine.v3_level3_diagnostic import DockerDiagnostic, ENGINEERING_MS, MAX_MS, MIN_MS
 from evolveengine.v3_level3_workload import EXTENDED_PAIRS, profile_inputs, synthetic_profile_inputs
@@ -60,9 +60,15 @@ def authorization(path, pin):
              'candidate scope requires pinned Native controls')
     elif scope == ENGINEERING_EXPLORATION:
         need(type(controls) is dict and {'replay','replay_sha256'} <= set(controls) <=
-             {'replay','replay_sha256','profile_artifacts','natural_workload_sha256','chat_workload','weight_audit','trajectory_calibration','split_quality'}
+             {'replay','replay_sha256','profile_artifacts','natural_workload_sha256','chat_workload','weight_audit','trajectory_calibration','split_quality','fp8_sampling_policy'}
              and type(controls['replay']) is str and Path(controls['replay']).is_absolute()
              and control_run._sha(controls['replay_sha256']), 'engineering scope requires a pinned Graph E0 replay')
+        if 'fp8_sampling_policy' in controls:
+            ref = controls['fp8_sampling_policy']
+            need(set(controls) == {'replay', 'replay_sha256', 'fp8_sampling_policy'}
+                 and type(ref) is dict and ref.keys() == {'path', 'sha256'}
+                 and type(ref['path']) is str and Path(ref['path']).is_absolute() and control_run._sha(ref['sha256']),
+                 'invalid FP8 sampling registration')
         if 'natural_workload_sha256' in controls:
             need(row['jobs'] is None and control_run._sha(controls['natural_workload_sha256'])
                  and 'develop_profile' in row['max_per_op'], 'invalid natural workload registration')
@@ -153,10 +159,35 @@ def graph_replay_peak(replay, *, telemetry_only=False):
     return peak
 
 
+def fp8_replay_peak(replay, *, workload, engine, long_context):
+    """Validate a pinned FP8 Worker replay without treating it as an E0/E0 pair."""
+    need(replay.get('kind') == 'trusted_engineering_replay_not_E0_E0_pair'
+         and replay.get('profile') == FP8_256K
+         and control_run._sha(engine) and replay.get('engine') == engine,
+         'FP8 E0 replay does not match the registered engine or profile')
+    quality, measure = (replay['verdicts'][op] for op in ('develop_quality', 'develop_measure'))
+    q, m = quality['data'], measure['data']
+    cases = (*QUALITY_CASES, LONG_CTX_CASE) if long_context else QUALITY_CASES
+    peak = q.get('observed_peak_sample_bytes')
+    need(quality['status'] == 'valid' and measure['status'] == 'observed'
+         and q.get('engine') == m.get('engine') == engine
+         and q.get('case_outcomes') == dict.fromkeys(cases, 'pass')
+         and type(peak) is int and 0 < peak < E0_MEMORY_GUARD_BYTES - control_run.MARGIN_BYTES
+         and m.get('profiler_enabled') is False, 'FP8 E0 quality or timing evidence is incomplete')
+    check_fp8_fixed_timing(m, workload=workload, pair=0)
+    return peak
+
+
 def engineering_ceiling(settings, contract_engine, calibration, controls):
     path = Path(controls['replay'])
     replay = control_run.read_pinned(path, controls['replay_sha256'])
-    peak = graph_replay_peak(replay, telemetry_only=controls.get('weight_audit') in WEIGHT_AUDITS)
+    telemetry_only = controls.get('weight_audit') in WEIGHT_AUDITS
+    if settings['launch_profile'] == FP8_256K:
+        need(not telemetry_only, 'FP8 Worker replay requires its own quality registration')
+        peak = fp8_replay_peak(replay, workload=settings['measure_workload_sha256'],
+                               engine=contract_engine.digest, long_context='anchor_long_ctx' in settings)
+    else:
+        peak = graph_replay_peak(replay, telemetry_only=telemetry_only)
     registration = (path.parent/'registration.json').read_bytes()
     prior = json.loads(registration)
     prior_config = prior['config']
@@ -174,14 +205,14 @@ def engineering_ceiling(settings, contract_engine, calibration, controls):
          and 'timing_text' in settings and replay['profile'] == settings['launch_profile']
          and replay['engine'] == contract_engine.digest
          and replay['verdicts']['develop_quality']['data']['memory_source'] == calibration['source'],
-         'Graph replay does not match the registered node, engine and observation protocol')
+         'E0 replay does not match the registered node, engine and observation protocol')
     for operation in ('develop_quality', 'develop_measure'):
         record = control_run.read_pinned(path.parent/f'{operation}.json', replay['receipts'][operation])
         need(record['result'] == replay['verdicts'][operation]
              and record['observation_sha256'] == record['result']['data']['receipt_id']
              and record['observation_sha256'] == digest((path.parent/operation/operation/'receipt.json').read_bytes()),
-             'Graph replay receipt differs from its archived observation')
-    return None if controls.get('weight_audit') in WEIGHT_AUDITS else peak + control_run.MARGIN_BYTES
+             'E0 replay receipt differs from its archived observation')
+    return None if telemetry_only else peak + control_run.MARGIN_BYTES
 
 
 class EngineeringWorker(NativeWorker):
@@ -200,7 +231,8 @@ class EngineeringWorker(NativeWorker):
         self.profile_timing = profile_timing
         self.profiles = {}
         cache_dir = Path('/var/tmp/ee-l3-host-asset-cache') if host_asset_cache is None else Path(host_asset_cache)
-        self.asset_store = WorkerAssetStore(self.root / 'controlled-assets', host_cache=cache_dir)
+        self.asset_store = WorkerAssetStore(self.root / 'controlled-assets',
+                                            host_cache=None if settings.get('launch_profile') == FP8_256K else cache_dir)
         self.asset_resolver = self.asset_store.resolve_for_engine
         if profile_artifacts is not None:
             manifest = Path(profile_artifacts['manifest'])
@@ -441,6 +473,8 @@ class EngineeringWorker(NativeWorker):
             need(reference.candidate==engine.digest and reference.identity in self.trajectory_lane.teacher_deployments,
                  'E0 bootstrap differs from calibrated teacher')
             self.trajectory_e0=reference
+        elif self.settings['launch_profile'] == FP8_256K and getattr(self, 'sampling_lane', None) is not None:
+            self.trajectory_e0 = deployment
         return result
 
 
@@ -523,6 +557,16 @@ def make_worker(root, settings, registration, lease, lease_pin, *, scope, contro
         worker.asset_store = WorkerAssetStore(worker.root / 'controlled-assets',
                                               host_cache=Path('/var/tmp/ee-l3-host-asset-cache'))
         worker.asset_resolver = worker.asset_store.resolve_for_engine
+    if controls and controls.get('fp8_sampling_policy'):
+        from evolveengine.v3_level3_sampling import fp8_plan
+        from evolveengine.v3_level3_sampling_lane import SamplingLane
+        need(settings['launch_profile'] == FP8_256K, 'FP8 sampling requires the registered FP8 launch profile')
+        ref = controls['fp8_sampling_policy']
+        spec = control_run.read_pinned(Path(ref['path']), ref['sha256'], cap=16 << 20)
+        plan = fp8_plan(spec, settings['timing_text']['sampling'])
+        script = (HERE / 'observe_fp8_sampling.py').read_bytes()
+        worker.sampling_lane = SamplingLane(worker, collectors['develop_quality'],
+                                            fp8_inputs=(script, canonical(plan), ref['sha256']))
     if controls and controls.get('chat_workload'):
         from evolveengine.v3_level3_eos import grade
         from evolveengine.v3_level3_trajectory_lane import TrajectoryCollector, scripts

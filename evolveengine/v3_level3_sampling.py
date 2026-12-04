@@ -8,6 +8,21 @@ SAMPLES = 2048
 EVENT_MARGIN = 0.12
 
 
+def fp8_plan(document, sampling):
+    """Validate the case IDs and token prefixes independently of either deployment."""
+    if (type(document) is not dict or document.keys() != {'schema', 'cases', 'batch_size'}
+            or document['schema'] != 'fp8-service-sampling-v1'
+            or type(document['batch_size']) is not int or not 1 <= document['batch_size'] <= 64
+            or type(document['cases']) is not dict or document['cases'].keys() != {str(case) for case in CASES}):
+        raise ValueError('invalid registered FP8 sampling cases')
+    cases = document['cases']
+    if (any(type(ids) is not list or not 1 <= len(ids) <= 262144 - 3
+            or any(type(token) is not int or not 0 <= token < VOCAB for token in ids) for ids in cases.values())
+            or len({tuple(ids) for ids in cases.values()}) != len(CASES)):
+        raise ValueError('invalid or duplicate registered FP8 sampling prefixes')
+    return dict(cases=cases, samples=SAMPLES, batch_size=document['batch_size'], sampling=sampling)
+
+
 def checked_samples(row):
     if (type(row) is not dict or tuple(sorted(row)) != tuple(sorted(str(i) for i in CASES))
             or any(type(samples) is not list or len(samples) != SAMPLES for samples in row.values())):

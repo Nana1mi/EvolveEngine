@@ -31,6 +31,8 @@ OPERATIONS = ('develop_quality', 'develop_measure', 'develop_profile')
 # Ratios combine these scene-specific quantities; raw latency/throughput never disappear.
 DEV_SCORE_RULE = {'W1':'decode_tokens_per_s','W2':'decode_tokens_per_s',
                   'W3':'reciprocal_ttft_per_s','W4':'wave_output_tokens_per_s'}
+FP8_SERVICE_SCORE_RULE = DEV_SCORE_RULE | {'W4': 'common_decode_tokens_per_s'}
+FP8_FIXED_TIMING = 'fp8_fixed_work_stochastic_v1'
 WORKBUDDY_SCORE_RULE = {'W1':'decode_tokens_per_s','W2':'reciprocal_ttft_per_s',
                         'W3':'decode_tokens_per_s','W4':'wave_output_tokens_per_s'}
 WORKBUDDY_V2_SCORE_RULE = {'W1':'decode_tokens_per_s','W2':'reciprocal_ttft_per_s',
@@ -95,6 +97,7 @@ class EvidencePolicy:
     workbuddy_v2: bool = False
     scene_warm_waves: Mapping[str, int] | None = None
     scene_timed_waves: Mapping[str, int] | None = None
+    streaming_progress: bool = False
 
 
 @dataclass(frozen=True)
@@ -124,6 +127,27 @@ def _need(ok, reason):
 
 def _digest(value):
     return type(value) is str and re.fullmatch(r'[0-9a-f]{64}', value) is not None
+
+
+def check_fp8_fixed_timing(data, *, workload, pair):
+    """Check the summary of an authenticated fixed-work FP8 observation."""
+    _need(_digest(workload) and data.get('streaming_timing_workload_sha256') == workload
+          and data.get('timing_protocol') == FP8_FIXED_TIMING
+          and 'timing_mode' not in data and 'replay_protocol' not in data,
+          'observation lacks the registered FP8 stochastic workload')
+    _need(type(data.get('measurement_pair')) is int and data['measurement_pair'] == pair
+          and _digest(data.get('measurement_inputs_sha256')) and _digest(data.get('timed_outputs_sha256')),
+          'FP8 observation lacks the expected pair or timing fingerprints')
+    scenes = data.get('scenes')
+    _need(type(scenes) is dict and scenes.keys() == FP8_SERVICE_SCORE_RULE.keys(),
+          'FP8 observation lacks its registered timing scenes')
+    for scene in scenes.values():
+        score = scene.get('dev_score') if type(scene) is dict else None
+        _need(type(score) in (int, float) and math.isfinite(score) and score > 0,
+              'FP8 observation lacks a positive timing score')
+    w4 = scenes['W4']
+    _need(w4['dev_score'] == w4.get('common_decode_toks_per_s'),
+          'FP8 W4 score differs from the common decode throughput')
 
 
 def _uint(value, minimum=0):
@@ -530,6 +554,39 @@ def _summarize_decode_curve(curve, nominal_lanes):
     return out
 
 
+def _streaming_metrics(requests):
+    progress = []
+    gaps = []
+    for request in requests:
+        points = request.get('chunk_progress')
+        _need(type(points) is list and 1 <= len(points) <= request['output'] and
+              all(type(point) is list and len(point) == 2 and all(_uint(v, 1) for v in point) for point in points),
+              'missing or invalid committed chunk progress')
+        first = [request['first_ns'], request.get('first_chunk_tokens', 1)]
+        last = [request['last_ns'], request['output']]
+        _need(points[0] == first and points[-1] == last, 'chunk progress does not match stream bounds')
+        for (before_time, before_count), (after_time, after_count) in zip(points, points[1:]):
+            _need(before_time < after_time and before_count < after_count, 'chunk progress must strictly advance')
+            gaps.append((after_time - before_time) / 1e6)
+        progress.append(points)
+    start = max(points[0][0] for points in progress)
+    end = min(points[-1][0] for points in progress)
+    window_ns = max(0, end - start)
+    counts = []
+    if window_ns:
+        for points in progress:
+            start_count = max(count for at_ns, count in points if at_ns <= start)
+            end_count = max(count for at_ns, count in points if at_ns <= end)
+            counts.append(end_count - start_count)
+    return dict(
+        common_decode_seconds=window_ns / 1e9,
+        common_decode_toks_per_s=sum(counts) * 1e9 / window_ns if window_ns else None,
+        common_decode_p20_lane_toks_per_s=(sorted(counts)[math.ceil(.2 * len(counts)) - 1] * 1e9 / window_ns
+                                             if window_ns else None),
+        p95_chunk_interval_ms=sorted(gaps)[math.ceil(.95 * len(gaps)) - 1] if gaps else None,
+    )
+
+
 def _measure(row, p, path):
     from math import exp, log
     _need(row['workload_sha256'] == p.measure_workload_sha256 and row['clock'] == 'external_client_monotonic',
@@ -559,6 +616,7 @@ def _measure(row, p, path):
     if p.measure_input_hashes is not None:
         _need(set(p.measure_input_hashes) == set(p.scenes) and _uint(p.measure_pair) and
               row['pair_index'] == p.measure_pair, 'wrong timing request plan')
+    streaming_progress = getattr(p, 'streaming_progress', False)
     metrics = {s: [] for s in p.scenes}
     scene_curves = {s: [] for s in p.scenes}
     waves = _raw_rows(path, row)
@@ -701,6 +759,7 @@ def _measure(row, p, path):
         if not p.natural_eos:
             _need(len(reqs) == 1 or max(firsts) < min(lasts), 'concurrent decode overlap not observed')
         windows.append((a, b))
+        stream_metrics = _streaming_metrics(reqs) if streaming_progress else {}
         if wave['timed']:
             ttft_ms = median(ttft)
             tpot_ms = median(tpot) if tpot else None
@@ -727,10 +786,14 @@ def _measure(row, p, path):
                 score = exp((15.0 * log(w4_hot_tps) + 15.0 * log(1000.0 / w4_cold_ttft)) / 30.0)
             elif rule == 'guardrail_64k':
                 score = 1000.0 / tpot_ms if tpot_ms else None
+            elif rule == 'common_decode_tokens_per_s':
+                score = stream_metrics.get('common_decode_toks_per_s')
+                _need(score is not None and score > 0, 'no common decode interval in timed service wave')
             else:
                 score = {'decode_tokens_per_s':1000/tpot_ms if tpot_ms else None,
                          'reciprocal_ttft_per_s':1000/ttft_ms,'wave_output_tokens_per_s':overall}[rule]
             numbers = dict(ttft_ms=ttft_ms,tpot_ms=tpot_ms,output_toks_per_s=overall,dev_score=score)
+            numbers.update(stream_metrics)
             if p.natural_eos:
                 numbers.update(output_tokens=sum(lengths), e2e_ms=median((d-s)/1e6 for s,d in zip(starts,dones)))
             if p.workbuddy_sla:
@@ -807,6 +870,10 @@ def _measure(row, p, path):
             data['chat_corpus_sha256'] = p.chat_corpus_sha256
             if not p.workbuddy_sla:
                 data['w3_requests'] = w3_requests
+    if streaming_progress:
+        data['streaming_timing_workload_sha256'] = p.measure_workload_sha256
+        if not p.natural_eos and p.score_rule == FP8_SERVICE_SCORE_RULE:
+            data['timing_protocol'] = FP8_FIXED_TIMING
     if p.measure_input_hashes is not None:
         for summary in speculative.values():
             summary['accept_rate'] = summary['accepted'] / summary['proposed'] if summary['proposed'] else None
@@ -1051,7 +1118,7 @@ def validate_evidence(root: Path, policy: EvidencePolicy, receipt_sha256: Mappin
             elif op == 'develop_measure':
                 if policy.measure_input_hashes is not None:
                     raw_inputs = paths['timing-inputs.json'].read_bytes()
-                    max_inputs_bytes = (32 << 20) if policy.workbuddy_sla else (2 << 20)
+                    max_inputs_bytes = (32 << 20) if (policy.workbuddy_sla or policy.streaming_progress) else (2 << 20)
                     _need(len(raw_inputs) <= max_inputs_bytes and
                           input_fingerprints(_json(raw_inputs)) == policy.measure_input_hashes,
                           'materialized timing request plan differs')
@@ -1061,6 +1128,7 @@ def validate_evidence(root: Path, policy: EvidencePolicy, receipt_sha256: Mappin
                 if policy.replay_protocol:
                     _need(policy.replay_protocol == BOUND_REPLAY and policy.natural_eos and
                           policy.measure_input_hashes is not None, 'unregistered stream replay policy')
+                if policy.replay_protocol or policy.streaming_progress:
                     witnessed = [_json(line) for line in paths['observer.stdout'].read_bytes().splitlines()]
                     _need(canonical(witnessed) == canonical(_raw_rows(paths['timing.jsonl'], row)),
                           'host record differs from external timing stream')

@@ -371,7 +371,9 @@ def runtime_container_args(deployment, *, image, name, gpu_uuid=None, scratch_mi
     return args
 
 
-MODEL_FORMATS = frozenset({'gguf', 'bf16_safetensors'})
+FP8_SAFETENSORS = 'fp8_safetensors'
+SAFETENSORS_FORMATS = frozenset({'bf16_safetensors', FP8_SAFETENSORS})
+MODEL_FORMATS = frozenset({'gguf', *SAFETENSORS_FORMATS})
 
 
 @dataclass(frozen=True)
@@ -393,11 +395,16 @@ class ServiceSpec:
         files = dict(self.model_files)
         _need(len(files) == len(self.model_files) and {'tokenizer.json','chat_template.jinja'} <= files.keys(),
               'tokenizer/template pins missing')
-        if self.model_format == 'bf16_safetensors':
-            _need(self.gguf is None and self.gguf_sha256 is None, 'BF16 safetensors spec cannot bind a GGUF file')
-            _need({'config.json', 'model.safetensors.index.json'} <= files.keys()
-                  and any(name.endswith('.safetensors') for name in files),
-                  'BF16 safetensors pins missing')
+        if self.model_format in SAFETENSORS_FORMATS:
+            _need(self.gguf is None and self.gguf_sha256 is None, 'safetensors spec cannot bind a GGUF file')
+            index = 'model.safetensors.index.json'
+            _need('config.json' in files and any(name.endswith('.safetensors') for name in files),
+                  'safetensors pins missing')
+            if self.model_format == 'bf16_safetensors':
+                _need(index in files, 'BF16 safetensors index pin missing')
+            else:
+                _need('generation_config.json' in files and ('model.safetensors' in files) != (index in files),
+                      'FP8 model must pin sampling defaults and one safetensors layout')
         else:
             _need(self.gguf is not None and self.gguf_sha256 is not None, 'GGUF asset must be pinned')
             gguf = self.gguf.resolve(strict=True)
@@ -411,7 +418,7 @@ class ServiceSpec:
                   _hash_file(path,path.stat().st_size,deadline=deadline) == expected,'trusted model asset hash mismatch')
         # Mount neither unregistered tokenizer assets nor model-side executables.
         staged = {path.relative_to(model).as_posix() for path in model.rglob('*') if path.is_file() or path.is_symlink()}
-        if self.model_format == 'bf16_safetensors':
+        if self.model_format in SAFETENSORS_FORMATS:
             _need(staged == files.keys(), 'model directory contains unregistered bytes')
             return dict(files)
         # A regular empty mount point permits Docker to overlay the separately
@@ -454,6 +461,16 @@ LAUNCH_BF16_WORKBUDDY_64K = ('-m','sglang.launch_server','--model-path','/model'
                              '--reasoning-parser','qwen3')
 
 
+FP8_256K = 'fp8_256k'
+LAUNCH_FP8_256K = ('-m', 'sglang.launch_server', '--model-path', '/model', '--load-format', 'safetensors',
+                  '--dtype', 'bfloat16', '--kv-cache-dtype', 'bf16', '--tokenizer-path', '/model',
+                  '--chat-template', '/model/chat_template.jinja', '--host', '127.0.0.1', '--port', '30091',
+                  '--served-model-name', 'spark26-fp8', '--tp-size', '1', '--context-length', '262144',
+                  '--mem-fraction-static', '0.77', '--max-running-requests', '24',
+                  '--swa-full-tokens-ratio', '0.2', '--stream-interval', '1',
+                  '--incremental-streaming-output')
+
+
 IMMEDIATE_GRAPH_WIRE = 'graph_defaults_incremental'
 BF16_WORKBUDDY_64K = 'bf16_workbuddy_64k'
 BF16_WORKBUDDY_64K_V2 = 'bf16_workbuddy_64k_v2'
@@ -461,6 +478,7 @@ BF16_WORKBUDDY_64K_V3 = 'bf16_workbuddy_64k_v3'
 WORKBUDDY_PROFILES = frozenset({BF16_WORKBUDDY_64K, BF16_WORKBUDDY_64K_V2, BF16_WORKBUDDY_64K_V3})
 GRAPH_PROFILES = {
     'diagnostic_eager': frozenset(),
+    FP8_256K: frozenset(),
     'decode_graph': frozenset({'--disable-decode-cuda-graph'}),
     'graph_defaults': frozenset({'--disable-decode-cuda-graph', '--disable-prefill-cuda-graph'}),
     IMMEDIATE_GRAPH_WIRE: frozenset({'--disable-decode-cuda-graph', '--disable-prefill-cuda-graph'}),
@@ -473,6 +491,12 @@ GRAPH_PROFILES = {
 def launch_args(spec, deployment=None):
     from .v3_level3_startup import apply
     _need(spec.launch_profile in GRAPH_PROFILES, 'unregistered launch profile')
+    model_format = getattr(spec, 'model_format', 'gguf')
+    _need(model_format in MODEL_FORMATS, 'unsupported model format')
+    _need((spec.launch_profile == FP8_256K) == (model_format == FP8_SAFETENSORS),
+          'FP8 launch profile and model format must be registered together')
+    if spec.launch_profile == FP8_256K:
+        return apply(LAUNCH_FP8_256K, getattr(deployment, 'runtime_config', b''))
     if spec.launch_profile in WORKBUDDY_PROFILES:
         _need(getattr(spec, 'model_format', 'gguf') == 'bf16_safetensors',
               'bf16_workbuddy_64k launch profile requires bf16_safetensors model format')
@@ -497,7 +521,7 @@ def validate_container(raw, deployment, spec, name):
         pins[DEPS_TARGET] = (str(deployment.deps_dir), False, 'bind')
     for alias, _, folder in getattr(deployment, 'asset_mounts', ()):
         pins[f'{ASSETS_TARGET}/{alias}'] = (str(folder), False, 'bind')
-    if getattr(spec, 'model_format', 'gguf') != 'bf16_safetensors':
+    if getattr(spec, 'model_format', 'gguf') == 'gguf':
         pins[f'/model/{WEIGHT}'] = (str(spec.gguf),False,'bind')
     env = dict(line.split('=',1) for line in conf['Env'] if '=' in line)
     expected_env = runtime_env_for(deployment)
@@ -574,7 +598,7 @@ class DockerService:
         try:
             cleanup_needed = True
             model_mounts = ['--mount', f'type=bind,src={spec.model_dir},dst=/model,readonly']
-            if getattr(spec, 'model_format', 'gguf') != 'bf16_safetensors':
+            if getattr(spec, 'model_format', 'gguf') == 'gguf':
                 model_mounts += ['--mount', f'type=bind,src={spec.gguf},dst=/model/{WEIGHT},readonly']
             raw_id = run('create',*args,'--pull=never','--ipc','private','--no-healthcheck','--restart','no',
                          '--log-driver','local','--log-opt','max-size=8m',
