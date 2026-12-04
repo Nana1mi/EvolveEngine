@@ -245,7 +245,7 @@ def _verify(run, contract, proposal_segment=None):
                   meter['data']['measurement_pair'] == point['measurement_pair'] and
                   (all(row['comparable'] for row in replayed['output_work'].values()) if natural else fp8 or
                    baseline['data']['timed_outputs_sha256'] == meter['data']['timed_outputs_sha256']),
-                  'Paired timing evidence does not match')
+                  'Paired timing evidence does not match' if fp8 else 'Paired input or greedy output evidence does not match')
             recorded = _journal_event(db, LIFECYCLE + 'measure/' + development['receipt'])
             measured_quality = recorded['quality']
             qualification = {**chosen, 'quality': measured_quality}
