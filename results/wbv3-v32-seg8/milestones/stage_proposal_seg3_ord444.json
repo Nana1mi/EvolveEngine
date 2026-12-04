@@ -1,0 +1,110 @@
+{
+  "active_harness": "fa5a414c6f986f2ddca2dfd9c82ea5efd0ba81ef100fe4fde1c7429b899e5059",
+  "build_certification": {
+    "certified": true,
+    "cold_ancestor_build": "8a6fa11bda2a96aa9b4e91c9065e55ac017ad7fee9cb57d74cc63ae12506f1e3",
+    "cold_ancestor_engine": "a9aa7430024a59acb2792b3431b389488c19f53ed10c0a4de08ce45bf48d367c",
+    "deployment": "611bc4984772531534917759c506cd91c886825629c232244e33b35121cbadea",
+    "environment_sha256": "f6c45ef3f25c100c0c1df50e1fc5ddedd3a76e3911b4ed552873be5a78f4af16",
+    "impact": {
+      "blocking_reasons": [],
+      "changed_files": {
+        "ee_runtime.json": "runtime_config"
+      },
+      "identical_source": false,
+      "impact_kinds": [
+        "runtime_config"
+      ],
+      "requires_independent_cold": false,
+      "runtime_only_reusable": true
+    },
+    "kind": "certified_runtime_reuse",
+    "parent_build": "8a6fa11bda2a96aa9b4e91c9065e55ac017ad7fee9cb57d74cc63ae12506f1e3",
+    "parent_deployment": "d02811d08f1ebc324d280d85957bfd54b55873e104c64a59b2275aaff2b3c754",
+    "parent_engine": "a9aa7430024a59acb2792b3431b389488c19f53ed10c0a4de08ce45bf48d367c",
+    "policy": "certified-overlay-final-sampling-v1",
+    "reason": "verified_pure_runtime_over_certified_parent"
+  },
+  "checkpoint": "5c0f7038373b9fb8a8e76b0d46778684b5e23e9f5914090214648f0114d80cb4",
+  "chosen": {
+    "build": "5c888e25ab8a40a0ddb8c7cae8173130c411b4c16c21a433c240e84775b0722d",
+    "engine": "9e43453fd10d9748c1167e124a5ebece25dcc87c76fceda077784e55b1e203b8",
+    "quality": "fc4ecc5f8afbccbe83643cd551fa38de88d6470c10e5cad809370374aceed205"
+  },
+  "cold_verified": true,
+  "confirmation_policy": "certified-overlay-final-sampling-v1",
+  "kind": "stage_proposal",
+  "operation": "stage_proposal",
+  "score": {
+    "below_floor": [],
+    "candidate_first": 0,
+    "cold_build_verified": true,
+    "eligible_for_delivery": true,
+    "gain_status": "provisional_pending_weight_review",
+    "guardrail_intervals": {
+      "chunk_p95": [
+        0.8060323543227125,
+        0.8209504676965477
+      ],
+      "g64k_decode": [
+        1.5403679028077808,
+        1.548149661156485
+      ],
+      "g64k_ttft": [
+        1.3887179272027603,
+        1.3951834174650068
+      ],
+      "w4_cold_e2e": [
+        1.665624092548459,
+        1.7751737027425498
+      ]
+    },
+    "guardrail_ratios": {
+      "chunk_p95": 0.8134572135397043,
+      "g64k_decode": 1.5442538802891808,
+      "g64k_ttft": 1.3919469183735664,
+      "w4_cold_e2e": 1.7195267045749674
+    },
+    "intervals": {
+      "W1": [
+        1.9476570439655423,
+        1.9564323414957516
+      ],
+      "W2": [
+        1.549298930699938,
+        1.5593431207083346
+      ],
+      "W3": [
+        1.8893506109690175,
+        1.905495834766315
+      ],
+      "W4_cold": [
+        1.5464416086383026,
+        1.555469753354398
+      ],
+      "W4_hot": [
+        1.7639822502702567,
+        1.8343266318079048
+      ],
+      "W5": [
+        1.6108876025424652,
+        1.6122519991561166
+      ]
+    },
+    "pairs": 2,
+    "scene_ratios": {
+      "W1": 1.9520397616227494,
+      "W2": 1.5543129123531487,
+      "W3": 1.897406050273545,
+      "W4_cold": 1.5509491118555756,
+      "W4_hot": 1.7988106125179406,
+      "W5": 1.6115696564576083
+    },
+    "status": "eligible",
+    "uncertain_scenes": [],
+    "verified_replays": 1,
+    "version": "workbuddy-agent-serving-v3.2",
+    "weighted_score": 1.7203110115891518
+  },
+  "segment": 3
+}
