@@ -1,4 +1,4 @@
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 import json
 import os
@@ -133,10 +133,18 @@ class DevelopmentComparisonTests(TestCase):
     def test_reviewed_cold_nomination_exports_after_clean_continuous_pause(self):
         self.exercise_delivery(True, continuous=True)
 
-    def exercise_delivery(self, audit, continuous=False):
+    def test_exports_fp8_delivery_with_independent_sampling_and_paired_work(self):
+        self.exercise_delivery(False, fp8=True)
+
+    def test_exports_fp8_stage_proposal_without_external_weight_audit(self):
+        self.exercise_delivery(False, continuous=True, fp8=True)
+
+    def exercise_delivery(self, audit, continuous=False, fp8=False):
         import json
         from evolveengine import v3_level3_weight_audit as w
         from evolveengine.v3_level3_delivery import export_delivery
+        from evolveengine.v3_level3_evidence import FP8_FIXED_TIMING
+        from evolveengine.v3_level3_sampling import ALPHA, VERSION as SAMPLE_VERSION
         path = 'python/sglang/srt/engine.py'
         source = SourceContract({path: b'engine = 0\n'})
         baseline = source.from_args({'files': {}})
@@ -144,6 +152,7 @@ class DevelopmentComparisonTests(TestCase):
         runtime = dict(pi_image='a'*64, package_lock_sha='b'*64, runner_sha='c'*64,
                        base_config_sha='d'*64, node_version='24.13.0', pi_version='1.5.2')
         pairs, operations = [], []
+        draws = {}
 
         class Worker:
             @staticmethod
@@ -158,14 +167,33 @@ class DevelopmentComparisonTests(TestCase):
 
             def measure(self, engine, parent, cap, index):
                 pairs.append((index, engine.digest))
-                scores = {scene: dict(dev_score=103 if engine == candidate and scene == 'W2' else 100)
+                scores = {scene: dict(dev_score=103 if engine == candidate and scene == ('W4' if fp8 else 'W2') else 100)
                           for scene in business.WEIGHTS}
                 extra = dict(timing_mode='natural_eos', timing_workload_sha256='d'*64,
                              output_authentication=dict(method='independent_same_engine_replay',status='verified',replay_receipt='e'*64),
-                             timed_request_outputs={k:{'t':dict(sha256='a'*64,tokens=10,finish_reason='stop')} for k in scores}) if continuous else {}
+                             timed_request_outputs={k:{'t':dict(sha256='a'*64,tokens=10,finish_reason='stop')} for k in scores}) if continuous and not fp8 else {}
+                if fp8:
+                    scores['W4']['common_decode_toks_per_s'] = scores['W4']['dev_score']
+                    extra.update(timing_protocol=FP8_FIXED_TIMING, streaming_timing_workload_sha256='d'*64)
                 return self.record('develop_measure', engine, parent, dict(**extra,
                     scenes=scores, measurement_pair=index, measurement_inputs_sha256=f'{index:064x}',
-                    timed_outputs_sha256='c'*64))
+                    timed_outputs_sha256=('a' if fp8 and engine == baseline else 'c')*64))
+
+            def sampling(self, engine, build, cap, spec):
+                role = spec['role']
+                test_key = spec['milestone'], spec['stage']
+                evidence = f'{len(operations) + 1:064x}'
+                data = dict(protocol=SAMPLE_VERSION, challenge=spec, service=evidence,
+                            end_ns=len(operations) + 1, sampling_policy_sha256='e'*64,
+                            decision='reference' if role == 'reference' else 'pass',
+                            observed_engine=(baseline if role == 'reference' else engine).digest)
+                if role == 'reference':
+                    draws[test_key] = evidence
+                else:
+                    data.update(reference=draws[test_key], test=dict(status='pass', simultaneous_error=ALPHA,
+                                     events=[dict(lower_bound=0.0)]))
+                operations.append('develop_quality')
+                return WorkerResult(engine.digest, 'develop_quality', 'sampled', 1, build.evidence, evidence, data)
 
             @staticmethod
             def record(operation, engine, parent, data=None):
@@ -198,7 +226,10 @@ class DevelopmentComparisonTests(TestCase):
                              lambda *_: SimpleNamespace(rows=[], rejections=[], spent_input=0, spent_output=0),
                              runtime, 'test', MeteredLimits(None, None, None, None, 393216), node_ms=None, calls=None,
                              reservations=dict.fromkeys(CORE, 100), bootstrap_measure=True, paired_timing=True,
-                             continuous=continuous, scoring=(business.natural_policy('c'*64,'d'*64,dict.fromkeys(business.WEIGHTS,.01)) if continuous else business.VERSION),
+                             continuous=continuous, scoring=(
+                                 business.fp8_fixed_policy('c'*64, 'd'*64, dict.fromkeys(business.WEIGHTS,.01), 'e'*64) if fp8
+                                 else business.natural_policy('c'*64,'d'*64,dict.fromkeys(business.WEIGHTS,.01)) if continuous
+                                 else business.VERSION),
                              seed_engine=candidate, weight_audit=w.POLICY if audit else None)
             if audit:
                 root=Path(directory); folder=root/'run/weight-audit'; out=root/'bundle'
@@ -225,6 +256,27 @@ class DevelopmentComparisonTests(TestCase):
                             checks=dict.fromkeys(w.CHECKS,'fixture finding'),runtime_evidence_sha256=w.file_digest(blob))
                 w.record_review(folder,key,report,blob)
                 self.assertEqual(export_delivery(root,out,source,**args)['gain_status'],'externally_reviewed')
+            if fp8:
+                from sqlite3 import connect
+                root = Path(directory)
+                selected = result['stage_proposals'][0] if continuous else result['final']
+                args = {'proposal_segment': selected['segment']} if continuous else {}
+                points = [dict(engine=j['engine'], build=j['build'], development=j['performance'],
+                               **{k: j['data'][k] for k in ('measurement_pair', 'measurement_inputs_sha256', 'timed_outputs_sha256')})
+                          for j in result['jobs'] if 'performance' in j]
+                self.assertTrue(points)
+                (root/'registration.json').write_bytes(w.wire(dict(runtime=runtime, business_scoring=result['business_scoring'])))
+                (root/'settlement.json').write_bytes(w.wire(dict(status=result['status'], last_phase='worker_close',
+                    node_ms=result['node_ms'], worker_cost={'unsettled_node_reservation_ms': 0})))
+                (root/'performance-trajectory.json').write_bytes(w.wire(dict(reference=result['development_reference'],
+                    points=points, charged_node_ms=result['node_ms'])))
+                manifest = export_delivery(root, root/'bundle', source, **args)
+                self.assertIn('independent_sampling_sha256', manifest)
+                self.assertEqual(manifest['chosen'], selected['chosen'])
+                with closing(connect(root/'run/trajectory.sqlite3')) as db, db:
+                    db.execute("DELETE FROM events WHERE id LIKE 'dispatch/%' AND content LIKE '%milestone_sampling%'")
+                with self.assertRaisesRegex(ValueError, 'FP8 final sampling not passed'):
+                    export_delivery(root, root/'missing-sampling', source, **args)
         self.assertEqual(result['status'], 'incomplete' if continuous else 'pending_weight_review' if audit else 'delivered')
         summary=result['stage_proposals'][0]['score'] if continuous else result['chosen_business_score']
         self.assertEqual(summary['candidate_first'],3)

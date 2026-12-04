@@ -2800,7 +2800,7 @@ def explore(output, contract, worker, launcher, lease_factory, runtime, prompt, 
         historical_score, stalled_segments = float('-inf'), 0
         while segment is not None:
             # Trusted host marker only. Finish the current segment and close all leases normally.
-            if continuous and weight_audit and (output/'pause-after-segment').is_file():
+            if continuous and (weight_audit or state.scoring == business.FP8_FIXED_VERSION) and (output/'pause-after-segment').is_file():
                 reason = 'operator_pause_after_segment'
                 state.lifecycle.stop(segment, cause=reason)
                 break

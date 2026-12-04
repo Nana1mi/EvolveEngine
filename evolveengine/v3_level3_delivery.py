@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from .schema import digest as object_digest
 from . import v3_level3_scoring as business, v3_level3_weight_audit as weights
 from .v3_harness import Lineage, canonical, digest
+from .v3_level3_evidence import check_fp8_fixed_timing
 from .v3_level3_lifecycle import ROOT as LIFECYCLE
 from .v3_level3_run import WorkerResult, compare_dev
 from .v3_level3_source import SourceContract
@@ -64,22 +65,32 @@ def _same_measurement(replayed, archived):
     return replayed == archived
 
 
-def _sampling_proof(db, jobs, chosen, e0, milestone, report):
+def _journal_worker_result(db, job):
+    raw = {key: job[key] for key in ('engine', 'operation', 'status', 'node_ms', 'build', 'evidence', 'data')}
+    obj = object_digest(dict(kind='level3_worker_result', content=raw))
+    row = db.execute('SELECT content FROM objects WHERE id=? AND kind=?', (obj, 'level3_worker_result')).fetchone()
+    _need(row and json.loads(row[0]) == raw, 'Worker receipt differs from the journal')
+    return raw
+
+
+def _sampling_proof(db, jobs, chosen, e0, milestone, report, *, sampling_policy=None):
     """Replay the exact paid/charged draws from the immutable worker journal, not a marker in a nomination."""
     from . import v3_level3_sampling as sampling
     pins=report['receipts'];seen=set()
     _need(report['protocol']==sampling.VERSION and len(pins) in (2,4) and len(set(pins))==len(pins), 'invalid sampling receipt chain')
     for i,pin in enumerate(pins):
-        # The settled result object is itself content-addressed by kind and content.
-        job=jobs[pin];raw={k:job[k] for k in ('engine','operation','status','node_ms','build','evidence','data')}
-        data=raw['data']; obj=object_digest(dict(kind='level3_worker_result',content=raw))
-        row=db.execute('SELECT content FROM objects WHERE id=? AND kind=?',(obj,'level3_worker_result')).fetchone()
+        raw = _journal_worker_result(db, jobs[pin])
+        data = raw['data']
         role='trial' if i%2 else 'reference';stage=i//2+1
-        _need(row and json.loads(row[0])==raw and raw['engine']==chosen['engine'] and raw['build']==chosen['build'] and
+        _need(raw['engine']==chosen['engine'] and raw['build']==chosen['build'] and
               raw['operation']=='develop_quality' and raw['status']=='sampled' and data['protocol']==sampling.VERSION and
               data['challenge']==dict(milestone=milestone,role=role,stage=stage) and data['service'] not in seen and
               data['observed_engine']==(chosen['engine'] if i%2 else e0), 'sampling receipt not bound to chosen build or E0')
         seen.add(data['service'])
+        if sampling_policy is not None:
+            _need(data.get('sampling_policy_sha256') == sampling_policy, 'sampling policy differs from FP8 registration')
+            if i % 2:
+                _need(data['end_ns'] > jobs[pins[i-1]]['data']['end_ns'], 'FP8 sampling receipts are out of order')
         if i%2:
             _need(data['reference']==pins[i-1] and data['decision']==sampling.decision(data['test']) and
                   data['decision']==('inconclusive' if i<len(pins)-1 else report['decision']), 'unregistered sampling retest or disposition')
@@ -96,13 +107,14 @@ def _verify(run, contract, proposal_segment=None):
           (scoring is None or scoring == business.resolve_policy(
               business.VERSION if scoring['version'] == business.VERSION else scoring)),
           'Business scoring registration does not match the run')
+    fp8 = scoring is not None and scoring['version'] == business.FP8_FIXED_VERSION
     policy = registration.get('weight_audit')
     _need(policy == result.get('weight_audit') and policy in (None, *weights.POLICIES), 'weight review registration mismatch')
     staged = proposal_segment is not None
     if staged:
-        _need(policy and type(proposal_segment) is int and proposal_segment > 0 and
+        _need((policy or fp8) and type(proposal_segment) is int and proposal_segment > 0 and
               settlement['status'] == result['status'] == 'incomplete' and settlement['last_phase']=='worker_close',
-              'stage export needs a settled paused audit run')
+              'stage export needs a settled paused business run')
         proposals = [v for v in result.get('stage_proposals',[]) if v['segment']==proposal_segment]
         _need(len(proposals)==1 and proposals[0]['cold_verified'], 'no explicit cold-verified stage proposal')
         final = proposals[0]; lifecycle_key = f'segment/{proposal_segment}/proposal'; score = final['score']
@@ -149,6 +161,18 @@ def _verify(run, contract, proposal_segment=None):
         _need(_journal_event(db, LIFECYCLE + 'quality/' + chosen['quality']) == chosen,
               'Chosen quality receipt does not match lifecycle journal')
         source = _source(db, result, contract, chosen['engine'])
+        e0_id = contract.from_args({'files': {}}).digest
+        if fp8:
+            screens = [event for (raw,) in db.execute("SELECT content FROM events WHERE id LIKE 'dispatch/%'")
+                       if (event := json.loads(raw)).get('operation') == 'milestone_sampling'
+                       and event['milestone'] == 'final_nomination'
+                       and (event['engine'], event['build']) == (chosen['engine'], chosen['build'])]
+            _need(len(screens) == 1 and screens[0]['decision'] == 'pass', 'FP8 final sampling not passed')
+            sample = {key: screens[0][key] for key in ('protocol', 'decision', 'receipts')}
+            _sampling_proof(db, jobs, chosen, e0_id, 'final_nomination', sample,
+                            sampling_policy=scoring['sampling_policy_sha256'])
+            documents['sampling/final.json'] = weights.wire(dict(
+                screen=sample, observations=[jobs[key] for key in sample['receipts']]))
         if policy:
             packets = [r['packet'] for (raw,) in db.execute("SELECT content FROM events WHERE id LIKE 'dispatch/%'")
                        if (r:=json.loads(raw)).get('operation')=='weight_audit_requested' and
@@ -164,7 +188,6 @@ def _verify(run, contract, proposal_segment=None):
             report,_=weights.approved(folder,key,chosen)
             documents['weight-audit/packet.json']=weights.wire(doc)
             documents['weight-audit/review.json']=weights.wire(report)
-        e0_id = contract.from_args({'files': {}}).digest
         frozen_list = []
         frozen_by_ev = {}
         raw_frozen = registration.get('frozen_e0_references')
@@ -212,12 +235,17 @@ def _verify(run, contract, proposal_segment=None):
             _need(meter.get('performance') == development and _same_measurement(replayed, development),
                   'Development comparison does not replay')
             natural = scoring is not None and scoring['version'] in business.NATURAL_VERSIONS
+            if fp8:
+                for arm in (baseline, meter):
+                    check_fp8_fixed_timing(_journal_worker_result(db, arm)['data'],
+                                           workload=scoring['timing_workload_sha256'],
+                                           pair=point['measurement_pair'])
             _need(meter['data']['timed_outputs_sha256'] == point['timed_outputs_sha256'] and
                   meter['data']['measurement_inputs_sha256'] == point['measurement_inputs_sha256'] and
                   meter['data']['measurement_pair'] == point['measurement_pair'] and
-                  (all(row['comparable'] for row in replayed['output_work'].values()) if natural else
+                  (all(row['comparable'] for row in replayed['output_work'].values()) if natural else fp8 or
                    baseline['data']['timed_outputs_sha256'] == meter['data']['timed_outputs_sha256']),
-                  'Paired input or greedy output evidence does not match')
+                  'Paired timing evidence does not match')
             recorded = _journal_event(db, LIFECYCLE + 'measure/' + development['receipt'])
             measured_quality = recorded['quality']
             qualification = {**chosen, 'quality': measured_quality}
