@@ -1,0 +1,6 @@
+{"at_ns":1796389692373350685,"call":1,"event":"tool_started","tool":"facts"}
+{"at_ns":1796389703719949325,"call":1,"duration_ms":11347,"event":"tool_finished","status":200,"tool":"facts"}
+{"at_ns":1796389850448202070,"call":2,"event":"tool_started","tool":"history_search"}
+{"at_ns":1796389869104914720,"call":2,"duration_ms":18657,"event":"tool_finished","status":200,"tool":"history_search"}
+{"at_ns":1796389869106947443,"call":3,"event":"tool_started","tool":"workspace_status"}
+{"at_ns":1796389869112969389,"call":3,"duration_ms":6,"event":"tool_finished","status":200,"tool":"workspace_status"}

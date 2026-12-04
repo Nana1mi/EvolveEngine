@@ -1,0 +1,22 @@
+{
+  "build": "f0f530bf0ab1bce8150d892b87d5ae0cfe8cc1a638e887c07e1bfcfba5fa6a09",
+  "data": {
+    "challenge": {
+      "milestone": "final_nomination",
+      "role": "reference",
+      "stage": 1
+    },
+    "decision": "reference",
+    "deployment": "4258e68abfe3e1a8fe64fc518ca2cbf297af6f193113a7d1eddbf4557124c7ba",
+    "end_ns": 925516471284555,
+    "files_sha256": "5a0b0a74dfb04efc80d02c3b28a0bca6d48c961488578b8084f1a86b57d350f1",
+    "observed_engine": "bb6692df9207c5dc6b163c79c411a6627b23b8f395e0aef8a59bbd08c413fdaa",
+    "protocol": "milestone-sampling-two-look-v1",
+    "service": "33d8ec388c7fb2177de86c70318b0ac9c1b4d43e79500dab52bcba2d4082e1b1"
+  },
+  "engine": "df34644c83df6eab5441102bbfb051beb129977a6222e21e56cae9ebe2e80a05",
+  "evidence": "2d246c713693c724b4c19b3922044afa06fcf1956b122847cbed39484909efa4",
+  "node_ms": 150560,
+  "operation": "develop_quality",
+  "status": "sampled"
+}

@@ -1,0 +1,8 @@
+{"at_ns":1796385973939364884,"call":1,"event":"tool_started","tool":"facts"}
+{"at_ns":1796385985145960108,"call":1,"duration_ms":11207,"event":"tool_finished","status":200,"tool":"facts"}
+{"at_ns":1796385985149267207,"call":2,"event":"tool_started","tool":"workspace_status"}
+{"at_ns":1796385985154898679,"call":2,"duration_ms":6,"event":"tool_finished","status":200,"tool":"workspace_status"}
+{"at_ns":1796386050624447387,"call":3,"event":"tool_started","tool":"history_search"}
+{"at_ns":1796386068525765403,"call":3,"duration_ms":17901,"event":"tool_finished","status":200,"tool":"history_search"}
+{"at_ns":1796386149173512700,"call":4,"event":"tool_started","tool":"develop_build"}
+{"at_ns":1796386155294322051,"call":4,"duration_ms":6121,"event":"tool_finished","status":200,"tool":"develop_build"}

@@ -1,0 +1,4 @@
+{"at_ns":1796386399853858927,"call":1,"event":"tool_started","tool":"facts"}
+{"at_ns":1796386411024251714,"call":1,"duration_ms":11171,"event":"tool_finished","status":200,"tool":"facts"}
+{"at_ns":1796386411028376766,"call":2,"event":"tool_started","tool":"workspace_status"}
+{"at_ns":1796386411034307342,"call":2,"duration_ms":6,"event":"tool_finished","status":200,"tool":"workspace_status"}

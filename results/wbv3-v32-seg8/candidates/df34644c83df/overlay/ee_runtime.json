@@ -1,0 +1,13 @@
+{
+  "attention-backend": "triton",
+  "decode-attention-backend": "fa4",
+  "bf16-gemm-backend": "gemv",
+  "chunked-prefill-size": 32768,
+  "page-size": 64,
+  "triton-attention-num-kv-splits": 16,
+  "speculative-algorithm": "NGRAM",
+  "speculative-num-draft-tokens": 8,
+  "speculative-ngram-max-bfs-breadth": 1,
+  "speculative-ngram-min-bfs-breadth": 1,
+  "speculative-ngram-capacity": 10000000
+}

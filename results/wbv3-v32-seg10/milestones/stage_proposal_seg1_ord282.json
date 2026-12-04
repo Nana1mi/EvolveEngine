@@ -1,0 +1,94 @@
+{
+  "active_harness": "5d125f4021a5fd0babf49f195f78cd079bced737c1d2301dff9cad06df8bad74",
+  "build_certification": {
+    "certified": true,
+    "cold_ancestor_build": "f0f530bf0ab1bce8150d892b87d5ae0cfe8cc1a638e887c07e1bfcfba5fa6a09",
+    "cold_ancestor_engine": "df34644c83df6eab5441102bbfb051beb129977a6222e21e56cae9ebe2e80a05",
+    "impact": null,
+    "kind": "independent_cold",
+    "policy": "certified-overlay-final-sampling-v1",
+    "reason": "independent_cold_build"
+  },
+  "checkpoint": "14be20dcb5a1eb50b654f8bb578ef351237c0839f53b3f5cb27c9405e5449586",
+  "chosen": {
+    "build": "f0f530bf0ab1bce8150d892b87d5ae0cfe8cc1a638e887c07e1bfcfba5fa6a09",
+    "engine": "df34644c83df6eab5441102bbfb051beb129977a6222e21e56cae9ebe2e80a05",
+    "quality": "fe148431cd72474428eadb47b875257a95c1f924638bd55719a574e80a980352"
+  },
+  "cold_verified": true,
+  "confirmation_policy": "certified-overlay-final-sampling-v1",
+  "kind": "stage_proposal",
+  "operation": "stage_proposal",
+  "score": {
+    "below_floor": [],
+    "candidate_first": 0,
+    "cold_build_verified": true,
+    "eligible_for_delivery": true,
+    "gain_status": "provisional_pending_weight_review",
+    "guardrail_intervals": {
+      "chunk_p95": [
+        0.8169318695625135,
+        0.8170337996692479
+      ],
+      "g64k_decode": [
+        1.5480973701160874,
+        1.5676127170320118
+      ],
+      "g64k_ttft": [
+        1.4574142870439015,
+        1.4639425767640766
+      ],
+      "w4_cold_e2e": [
+        1.7465273592850965,
+        1.7670430215005424
+      ]
+    },
+    "guardrail_ratios": {
+      "chunk_p95": 0.8169828330262288,
+      "g64k_decode": 1.5578244845289189,
+      "g64k_ttft": 1.4606747847443073,
+      "w4_cold_e2e": 1.7567552425094681
+    },
+    "intervals": {
+      "W1": [
+        1.9533259511872891,
+        1.9647311028288568
+      ],
+      "W2": [
+        1.7001065262568478,
+        1.727019887021849
+      ],
+      "W3": [
+        1.8955097965197898,
+        1.9095239821086398
+      ],
+      "W4_cold": [
+        1.68010875548328,
+        1.7012604293204694
+      ],
+      "W4_hot": [
+        1.8242669791678465,
+        1.855426211922578
+      ],
+      "W5": [
+        1.6077954186764365,
+        1.663247775706736
+      ]
+    },
+    "pairs": 2,
+    "scene_ratios": {
+      "W1": 1.9590202271187573,
+      "W2": 1.7135103679001213,
+      "W3": 1.9025039854823973,
+      "W4_cold": 1.6906515142567273,
+      "W4_hot": 1.839780631133191,
+      "W5": 1.6352865662950526
+    },
+    "status": "eligible",
+    "uncertain_scenes": [],
+    "verified_replays": 1,
+    "version": "workbuddy-agent-serving-v3.2",
+    "weighted_score": 1.7813944345361752
+  },
+  "segment": 1
+}
