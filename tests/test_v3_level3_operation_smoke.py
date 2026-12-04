@@ -65,7 +65,8 @@ class OperationCoverageTests(TestCase):
                 state.business_summary = lambda _: policy
                 state.continuation_checkpoint = lambda _: cp
                 state.lifecycle = SimpleNamespace(load=lambda _:SimpleNamespace(harness='active'))
-                state.lineage = SimpleNamespace(active=lambda:SimpleNamespace(identity='active'),catalogue=lambda:[])
+                state.lineage = SimpleNamespace(active=lambda:SimpleNamespace(identity='active', items=()),
+                                                catalogue=lambda:[])
                 state.develop = Mock(return_value=(dict(status='observed') if name=='develop_stress' else
                                                  dict(status='built',data={'build_mode':'independent_cold'})))
                 unblock = Event()

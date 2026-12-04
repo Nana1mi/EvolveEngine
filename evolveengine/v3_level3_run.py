@@ -1572,10 +1572,7 @@ class Run:
         self.facts[address] = rows
         self.journal.put('level3_facts', rows)
         harness = self.lineage.active()
-        memory_files = dict(harness.items)
-        memory = tuple(self.journal.put('level3_harness_memory',
-                                      dict(path=name,value=memory_files[name].decode('utf-8')))
-                       for name in harness.manifest['load']['memory']) if self.continuous else ()
+        memory = self._record_harness_memory(harness)
         research = self.research.page_refs() if self.continuous and isinstance(self.research, WebResearch) else ()
         state = Checkpoint(self.qualified[engine], harness.identity, address, harness_memory=memory, research=research, wip=ref)
         cp = self.lifecycle.save(state)
@@ -1585,6 +1582,14 @@ class Run:
         self.latest_checkpoint = cp
         self._event('checkpoint_saved', checkpoint=cp, engine=engine, wip=wip)
         return cp
+
+    def _record_harness_memory(self, harness):
+        if not self.continuous:
+            return ()
+        files = dict(harness.items)
+        return tuple(self.journal.put('level3_harness_memory',
+                                      dict(path=name, value=files[name].decode('utf-8')))
+                     for name in harness.manifest['load']['memory'])
 
     def continuation_checkpoint(self, fallback):
         state = self.lifecycle.load(self.segment_checkpoint or fallback)
@@ -1609,9 +1614,12 @@ class Run:
             wip_ref = self.journal.put('level3_wip', draft)
             self.drafts[wip_ref] = base_engine_id, new_wip_engine
         research = self.research.page_refs() if self.continuous and isinstance(self.research, WebResearch) else cp.research
-        changed = (cp.harness != active_harness or wip_ref != cp.wip or tuple(research) != tuple(cp.research))
+        memory = self._record_harness_memory(self.lineage.get(active_harness))
+        changed = (cp.harness != active_harness or wip_ref != cp.wip or tuple(research) != tuple(cp.research)
+                   or memory != cp.harness_memory)
         if changed:
-            next_cp = replace(cp, harness=active_harness, wip=wip_ref, research=research)
+            next_cp = replace(cp, harness=active_harness, harness_memory=memory,
+                              wip=wip_ref, research=research)
             updated = self.lifecycle.save(next_cp)
             if self.scoring:
                 self._export_checkpoint(updated, next_cp, self.facts[next_cp.trusted_facts], overwrite=True)
@@ -1668,6 +1676,23 @@ class Run:
         pointer.write_text(path.name + '\n', encoding='ascii')
         pointer.replace(folder/'latest')
 
+    def _reusable_develop_build(self, engine_id):
+        build = self.builds.get(engine_id)
+        if build is None:
+            return None
+        if self.paired_timing and engine_id == self.e0.digest:
+            return build
+        if not self.scoring or not getattr(self, 'frozen_e0_references', False):
+            return None
+        qualification = self.qualified.get(engine_id)
+        if qualification is None or qualification.build != build.evidence:
+            return None
+        if not self.is_certified_build(engine_id, build)['certified']:
+            return None
+        if self.business_summary(engine_id)['eligible_for_delivery']:
+            return build
+        return None
+
     def _preflight_background(self, operation, args):
         fields = {'engine','scenes','windows','warm_waves','inputs','synthetic'} if operation == 'develop_profile' else {'engine'}
         need('engine' in args and args.keys() <= fields, f'{operation} requires an engine digest and supported arguments')
@@ -1703,8 +1728,8 @@ class Run:
             need(not ('inputs' in args and 'synthetic' in args), 'specify at most one of inputs or synthetic')
             need('inputs' not in args or type(args['inputs']) is dict, 'profile inputs must map scene names to waves')
             need('synthetic' not in args or type(args['synthetic']) is dict, 'profile synthetic must be a descriptor object')
-        if operation == 'develop_build' and self.paired_timing and identity == self.e0.digest and build is not None:
-            return  # Reuse the already verified development reference build.
+        if operation == 'develop_build' and self._reusable_develop_build(identity) is not None:
+            return
         if operation == 'confirm_cold_build' and (build.data.get('build_mode') == 'independent_cold'
                                                   or (not self.frozen_e0_references
                                                       and not self.business_summary(identity)['eligible_for_delivery'])):
@@ -2056,8 +2081,10 @@ class Run:
         if op in OPS:
             need(set(args) == {'engine'}, 'development requires an engine digest')
             candidate = self.engines[args['engine']]
-            if self.paired_timing and candidate.digest == self.e0.digest and op == 'develop_build' and candidate.digest in self.builds:
-                return 200, asdict(self.builds[candidate.digest])
+            if op == 'develop_build':
+                reusable = self._reusable_develop_build(candidate.digest)
+                if reusable is not None:
+                    return 200, asdict(reusable)
             if op == 'develop_measure' and self.paired_timing:
                 return 200, self.measure_pair(candidate)
             return 200, self.develop(op, candidate)
@@ -2233,6 +2260,24 @@ class Run:
                 final_files = submitted_bytes
                 final_load = args['load']
 
+            omitted_load = {
+                category: [path for path in active_load[category]
+                           if path in final_files and path not in candidate_snap.manifest['load'][category]]
+                for category in ('memory', 'skills')
+            }
+            omitted_load = {category: paths for category, paths in omitted_load.items() if paths}
+            if omitted_load and not replace_all:
+                reason = ('Existing files would stop loading. Preserve the load entries, '
+                          'use merge_with_active:true, or explicitly pass replace_all:true.')
+                if not dry_run:
+                    self._event('harness_submit_load_omission_blocked',
+                                active_harness=active_snap.identity, omitted_load=omitted_load)
+                return 200 if dry_run else 409, dict(
+                    status='harness_omitted_active_load', dry_run=dry_run,
+                    would_reject_omission=True, active_harness=active_snap.identity,
+                    omitted_load=omitted_load, reason=reason,
+                )
+
             added = sorted(set(final_files) - set(active_files))
             removed = sorted(set(active_files) - set(final_files))
             modified = sorted(p for p in (set(final_files) & set(active_files)) if final_files[p] != active_files[p])
@@ -2251,6 +2296,8 @@ class Run:
                     merged_with_active=merge_with_active,
                 )
             version = self.lineage.submit(MODE, final_files, final_load)
+            self.journal.event(f'level3/harness-submission/{active_snap.identity}/{version}',
+                               dict(version=version, parent=active_snap.identity))
             self._event(
                 op,
                 version=version,
@@ -2273,6 +2320,12 @@ class Run:
         if op == 'harness_activate':
             need(set(args) == {'version', 'expected'},
                  'harness_activate requires {version:<submitted sha256>, expected:<current active sha256 from harness_status or facts>}')
+            active = self.lineage.active().identity
+            candidate = self.lineage.get(args['version']).identity
+            receipt = self.journal.get_event(f'level3/harness-submission/{active}/{candidate}')
+            if candidate != active and receipt != dict(version=candidate, parent=active):
+                return 409, dict(status='harness_parent_changed', active=active, version=candidate,
+                                 reason='Submit the intended change against the active Harness before activation.')
             row = self.lineage.activate(MODE, args['version'], args['expected'], actor='agent_rpc',
                                         request_id=f'level3-{segment}-{len(self.events)}')
             self._event(op, **row)

@@ -481,6 +481,25 @@ class HarnessSubmitOmissionGuardTests(unittest.TestCase):
                 })
                 assert code == 200, act1
 
+                code, sub_sibling = gateway.dispatch('harness_submit', {
+                    'files': {'memory/durable.md':'Sibling snapshot'},
+                    'merge_with_active': True,
+                })
+                assert code == 200, sub_sibling
+                results['stale_activation'] = gateway.dispatch('harness_activate', {
+                    'version': st0['active'], 'expected': sub1['version'],
+                })
+                if results['stale_activation'][0] == 200:
+                    (run_dir / 'run' / 'pause-after-segment').write_text('pause\n', encoding='utf-8')
+                    return
+                unloaded = dict(load_v1, memory=[], skills=[])
+                results['blocked_load'] = gateway.dispatch('harness_submit', {
+                    'files': files_v1, 'load': unloaded,
+                })
+                results['preview_load'] = gateway.dispatch('harness_submit', {
+                    'files': files_v1, 'load': unloaded, 'dry_run': True,
+                })
+
                 # Replicate Segment 5->6 bug: submit only 2 edited files without merge_with_active
                 partial_files = {
                     'memory/durable.md': '# Updated memory\n',
@@ -518,6 +537,14 @@ class HarnessSubmitOmissionGuardTests(unittest.TestCase):
                 script_fn=script,
             )
 
+            self.assertEqual(results['stale_activation'][0], 409)
+            self.assertEqual(results['stale_activation'][1]['status'], 'harness_parent_changed')
+            self.assertEqual(results['blocked_load'][0], 409)
+            self.assertEqual(results['preview_load'][0], 200)
+            for _, receipt in (results['blocked_load'], results['preview_load']):
+                self.assertEqual(receipt['status'], 'harness_omitted_active_load')
+                self.assertEqual(receipt['omitted_load']['memory'], load_v1['memory'])
+                self.assertEqual(receipt['omitted_load']['skills'], load_v1['skills'])
             self.assertEqual(results['sub1']['file_count'], 10)
             self.assertTrue(results['dry']['would_reject_omission'])
             self.assertEqual(results['dry']['omitted_active_file_count'], 8)
