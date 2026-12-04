@@ -575,10 +575,10 @@ class CrossWorkerCertifiedBuildRestoreTests(unittest.TestCase):
             root = Path(td).resolve()
             contract = SourceContract(FILES, provenance={'revision': SGLANG_REVISION, 'archive_sha256': SGLANG_ARCHIVE_SHA256})
             e0 = contract.from_args({'files': {}})
-            parent_eng = contract.from_args({'files': {'python/sglang/srt/layers/quantization/gguf.py': '# parent gguf opt\n'}})
+            parent_eng = contract.from_args({'files': {'python/sglang/srt/layers/quantization/gguf.py': 'OPT_LEVEL = 1  # parent gguf opt\n'}})
             child_rt = contract.from_args({
                 'files': {
-                    'python/sglang/srt/layers/quantization/gguf.py': '# parent gguf opt\n',
+                    'python/sglang/srt/layers/quantization/gguf.py': 'OPT_LEVEL = 1  # parent gguf opt\n',
                     'ee_runtime.json': '{"chunked-prefill-size": 4096}\n',
                 },
             })
@@ -716,7 +716,7 @@ class CrossWorkerCertifiedBuildRestoreTests(unittest.TestCase):
             frozen_refs = _frozen_e0_refs(e0.digest)
 
             def s_prev(gateway, _eng):
-                gateway.dispatch('candidate_submit', {'parent': e0.digest, 'files': {'python/sglang/srt/layers/quantization/gguf.py': '# parent gguf opt\n'}})
+                gateway.dispatch('candidate_submit', {'parent': e0.digest, 'files': {'python/sglang/srt/layers/quantization/gguf.py': 'OPT_LEVEL = 1  # parent gguf opt\n'}})
                 gateway.dispatch('develop_build', {'engine': parent_eng.digest})
                 gateway.dispatch('develop_quality', {'engine': parent_eng.digest})
                 gateway.dispatch('confirm_performance', {'engine': parent_eng.digest})

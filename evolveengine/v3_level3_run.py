@@ -1,4 +1,5 @@
 """Level 3 exploration driver: trusted worker dispatch and durable Pi handoff."""
+import ast
 from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
@@ -11,16 +12,18 @@ from time import monotonic, sleep
 
 from .journal import Journal
 from .v3_level3_artifacts import HarnessAssets, validate_artifact_query
-from .v3_harness import Lineage, Snapshot, canonical, digest
+from .v3_harness import Lineage, Snapshot, canonical, digest, relative as harness_relative
 from .v3_level3_history import HistoricalArchive, is_archive_eligible
 from .v3_level3_holdout import register_review
 from .v3_level3_lifecycle import Checkpoint, Lifecycle, QualifiedEngine, RECOVERABLE
 from .v3_level3_upload import Upload
 from .v3_level3_web_research import SCOPE as WEB_SCOPE, WebResearch
 from . import (
+    v3_level3_deploy as deploy,
     v3_level3_inherit as inherit,
     v3_level3_policy as conf_policy,
     v3_level3_scoring as business,
+    v3_level3_startup as startup,
     v3_level3_weight_audit as weights,
 )
 from .v3_level3_workload import FIRST_LIVE_PAIR
@@ -50,6 +53,40 @@ class WorkerResult:
 
 def _digest(value):
     return type(value) is str and len(value) == 64 and all(ch in '0123456789abcdef' for ch in value)
+
+
+def _strip_python_inert_strings(node):
+    """Remove bare constant-string expression statements (docstrings / inert string tickets) from AST."""
+    for attr in ('body', 'orelse', 'finalbody'):
+        stmts = getattr(node, attr, None)
+        if not isinstance(stmts, list):
+            continue
+        cleaned = []
+        for stmt in stmts:
+            if (isinstance(stmt, ast.Expr)
+                    and isinstance(stmt.value, ast.Constant)
+                    and isinstance(stmt.value.value, str)):
+                continue
+            _strip_python_inert_strings(stmt)
+            cleaned.append(stmt)
+        if not cleaned and attr == 'body' and not isinstance(node, ast.Module):
+            cleaned = [ast.Pass()]
+        setattr(node, attr, cleaned)
+    for handler in getattr(node, 'handlers', ()) or ():
+        _strip_python_inert_strings(handler)
+    for case in getattr(node, 'cases', ()) or ():
+        _strip_python_inert_strings(case)
+
+
+def _semantic_python_digest(raw: bytes) -> str:
+    """Hash a Python source file after normalizing whitespace, comments, line numbers, and bare string literals."""
+    try:
+        text = raw.decode('utf-8')
+        tree = ast.parse(text)
+    except (UnicodeDecodeError, SyntaxError, ValueError, RecursionError):
+        return digest(raw)
+    _strip_python_inert_strings(tree)
+    return digest(ast.dump(tree, include_attributes=False).encode('utf-8'))
 
 
 def compare_dev(reference, candidate, *, replay_floors=None, scoring_version=None, require_candidate_replay=None):
@@ -277,7 +314,7 @@ class Run:
                  require_measurement=False, paired_timing=False, scoring=None, continuous=False, notify=None,
                  weight_audit=None, frozen_e0_references=None, protocol_change_notice=None,
                  history_roots=None, current_trace_dir=None, current_run_id='current',
-                 confirmation_policy=None):
+                 confirmation_policy=None, base_launch_argv=None):
         need(CORE <= reservations.keys() <= OPS and all(type(v) is int and v > 0 for v in reservations.values()),
              'worker reservations must cover build, quality and measurement')
         self.reference = None
@@ -324,6 +361,11 @@ class Run:
         self.engines, self.qualified, self.parents = {}, {}, {}
         self.engine_order = []
         self.latest_submitted_engine = None
+        self._server_arg_defaults = startup.extract_server_arg_defaults(getattr(contract, 'base', {}) or {})
+        self._base_launch_argv = self._resolve_base_launch_argv(worker, base_launch_argv)
+        self._base_py_semantic_cache = {}
+        self.semantic_engines = {}
+        self.engine_semantic_fingerprints = {}
         self.qualified_builds = {}
         self.receipts, self.builds, self.facts, self.drafts = {}, {}, {}, {}
         self.live_worker_builds = {}
@@ -522,11 +564,101 @@ class Run:
             frontier = set().union(*(self.parents.get(node, ()) for node in frontier)) - {None} - seen
         return False
 
-    def add_engine(self, engine, parent=None, *, diff_summary=None):
+    def _resolve_base_launch_argv(self, worker, explicit_base_argv=None):
+        if explicit_base_argv is not None:
+            return tuple(explicit_base_argv)
+        worker_argv = getattr(worker, 'base_launch_argv', None)
+        if worker_argv:
+            return tuple(worker_argv)
+        spec = getattr(worker, 'spec', None) or getattr(getattr(worker, 'service', None), 'spec', None)
+        if spec is not None and hasattr(spec, 'launch_profile'):
+            try:
+                return deploy.launch_args(spec)
+            except Exception:
+                pass
+        if self.scoring in business.WORKBUDDY_VERSIONS:
+            return deploy.LAUNCH_BF16_WORKBUDDY_64K
+        return ()
+
+    def _base_py_semantic_digest(self, path, raw):
+        cached = self._base_py_semantic_cache.get(path)
+        if cached is None:
+            cached = _semantic_python_digest(raw)
+            self._base_py_semantic_cache[path] = cached
+        return cached
+
+    def _semantic_fingerprint(self, engine, *, parent_engine=None):
+        """Compute canonical semantic fingerprint for an Engine, independent of no-op config/comment edits."""
+        base_files = getattr(self.contract, 'base', {}) or {}
+        raw_edits = getattr(engine, 'edits', None)
+        engine_files = dict(raw_edits) if raw_edits is not None else dict(getattr(engine, 'files', ()) or ())
+        engine_deleted = tuple(sorted(getattr(engine, 'deleted', ()) or ()))
+
+        if startup.PATH in engine_deleted:
+            raw_rt = None
+        elif startup.PATH in engine_files:
+            raw_rt = engine_files[startup.PATH]
+        else:
+            raw_rt = base_files.get(startup.PATH)
+        effective_rt, stripped_rt = startup.canonical_runtime_options(
+            raw_rt,
+            base_argv=self._base_launch_argv,
+            server_defaults=self._server_arg_defaults,
+        )
+
+        semantic_files = {}
+        cosmetic_only = set()
+        for path, content in sorted(engine_files.items()):
+            if path == startup.PATH:
+                continue
+            base_content = base_files.get(path)
+            if path.endswith('.py'):
+                sem_h = _semantic_python_digest(content)
+                if base_content is not None and sem_h == self._base_py_semantic_digest(path, base_content):
+                    if content != base_content:
+                        cosmetic_only.add(path)
+                    continue
+                semantic_files[path] = ('py_ast', sem_h)
+            else:
+                if base_content is not None and content == base_content:
+                    continue
+                semantic_files[path] = ('raw', digest(content))
+
+        if parent_engine is not None:
+            parent_files = conf_policy._effective_files(parent_engine, base_files)
+            cand_files = conf_policy._effective_files(engine, base_files)
+            for path in sorted(set(cand_files) & set(parent_files)):
+                if path.endswith('.py') and cand_files[path] != parent_files[path]:
+                    if _semantic_python_digest(cand_files[path]) == _semantic_python_digest(parent_files[path]):
+                        cosmetic_only.add(path)
+
+        semantic_deleted = [p for p in engine_deleted if p != startup.PATH and p in base_files]
+        payload = dict(
+            schema=startup.SEMANTIC_VERSION,
+            runtime=effective_rt,
+            files=semantic_files,
+            deleted=semantic_deleted,
+            build_args=dict(getattr(engine, 'build_args', {}) or {}),
+            assets=dict(getattr(engine, 'assets', {}) or {}),
+            python_deps=list(getattr(engine, 'python_deps', ()) or ()),
+        )
+        sem_fp = digest(canonical(payload))
+        return sem_fp, dict(
+            semantic_fingerprint=sem_fp,
+            canonical_runtime_options=effective_rt,
+            stripped_runtime_options=stripped_rt,
+            cosmetic_only_files=sorted(cosmetic_only),
+        )
+
+    def add_engine(self, engine, parent=None, *, diff_summary=None, semantic_fp=None):
         if engine.digest not in self.engines:
             self.engine_order.append(engine.digest)
         self.engines[engine.digest] = engine
         self.parents.setdefault(engine.digest, set()).add(parent)
+        if semantic_fp is None:
+            semantic_fp, _ = self._semantic_fingerprint(engine)
+        self.engine_semantic_fingerprints[engine.digest] = semantic_fp
+        self.semantic_engines.setdefault(semantic_fp, engine.digest)
         extra = dict(diff_summary) if diff_summary else {}
         with self._record_lock:
             source = self.journal.put('level3_engine', self.contract.to_args(engine))
@@ -1951,24 +2083,193 @@ class Run:
             diff_summary = self._inspect_candidate_vs_parent(
                 candidate, parent_engine, workspace_base_id=parent, work_changes=work_changes,
             )
+            sem_fp, sem_info = self._semantic_fingerprint(candidate, parent_engine=parent_engine)
+            diff_summary['semantic_fingerprint'] = sem_fp
+            diff_summary['canonical_runtime_options'] = sem_info['canonical_runtime_options']
+            if sem_info['stripped_runtime_options']:
+                diff_summary['stripped_runtime_options'] = sem_info['stripped_runtime_options']
+            if sem_info['cosmetic_only_files']:
+                diff_summary['cosmetic_only_files'] = sem_info['cosmetic_only_files']
+            existing_sem_id = self.semantic_engines.get(sem_fp)
+            is_sem_dup = existing_sem_id is not None and existing_sem_id != candidate.digest
             if dry_run:
-                return 200, dict(
+                out = dict(
                     dry_run=True,
                     would_register_engine=candidate.digest,
                     already_registered=(candidate.digest in self.engines),
                     parent=base,
                     **diff_summary,
                 )
-            cid = self.add_engine(candidate, base, diff_summary=diff_summary)
+                if is_sem_dup:
+                    dup_warn = (
+                        f'Would be rejected (409 semantic_duplicate_candidate): candidate {candidate.digest[:12]} '
+                        f'is semantically identical to already-registered engine {existing_sem_id[:12]}.'
+                    )
+                    out['would_reject_semantic_duplicate'] = True
+                    out['semantic_duplicate_of'] = existing_sem_id
+                    if 'warning' in out:
+                        out['warnings'] = [*out.get('warnings', [out['warning']]), dup_warn]
+                        out['warning'] = out['warning'] + ' ' + dup_warn
+                    else:
+                        out['warning'] = dup_warn
+                return 200, out
+            if is_sem_dup:
+                reason = (
+                    f'Candidate {candidate.digest[:12]} is semantically identical to already-registered '
+                    f'engine {existing_sem_id[:12]} (no-free-redraws). Restating default or base-launch '
+                    'runtime options, reordering JSON, setting false boolean no-ops, or making '
+                    'comment/whitespace/docstring-only Python edits cannot mint a new evaluation identity. '
+                    'Make a substantive code or effective runtime change, or reuse the existing engine digest.'
+                )
+                self._event(
+                    'candidate_semantic_duplicate_rejected',
+                    attempted_engine=candidate.digest,
+                    existing_engine=existing_sem_id,
+                    parent=base,
+                    semantic_fingerprint=sem_fp,
+                    stripped_runtime_options=sem_info['stripped_runtime_options'],
+                    cosmetic_only_files=sem_info['cosmetic_only_files'],
+                )
+                return 409, dict(
+                    status='semantic_duplicate_candidate',
+                    existing_engine=existing_sem_id,
+                    attempted_engine=candidate.digest,
+                    parent=base,
+                    semantic_fingerprint=sem_fp,
+                    canonical_runtime_options=sem_info['canonical_runtime_options'],
+                    stripped_runtime_options=sem_info['stripped_runtime_options'],
+                    cosmetic_only_files=sem_info['cosmetic_only_files'],
+                    reason=reason,
+                )
+            cid = self.add_engine(candidate, base, diff_summary=diff_summary, semantic_fp=sem_fp)
             self.latest_submitted_engine = cid
             return 200, dict(engine=cid, parent=base, **diff_summary)
         if op == 'harness_submit':
-            need(set(args) == {'files', 'load'} and type(args['files']) is dict
-                 and all(type(v) is str for v in args['files'].values()),
-                 'invalid Harness upload: expected {paths:[relative files under /scratch/harness/{prompts,skills,extensions,workflows,memory,deps}/], load:{prompts,skills,extensions,workflows,memory}}')
-            version = self.lineage.submit(MODE, {k:v.encode() for k,v in args['files'].items()}, args['load'])
-            self._event(op, version=version)
-            return 200, dict(version=version)
+            allowed_keys = {'files', 'load', 'merge_with_active', 'deleted', 'replace_all', 'dry_run'}
+            need(type(args) is dict and set(args) <= allowed_keys and 'files' in args
+                 and type(args['files']) is dict
+                 and all(type(k) is str and type(v) is str for k, v in args['files'].items()),
+                 'invalid Harness upload: expected {paths:[relative files under /scratch/harness/{prompts,skills,extensions,workflows,memory,deps}/], load:{prompts,skills,extensions,workflows,memory}, merge_with_active?:bool, deleted?:[paths], replace_all?:bool, dry_run?:bool}')
+            merge_with_active = args.get('merge_with_active', False)
+            replace_all = args.get('replace_all', False)
+            dry_run = args.get('dry_run', False)
+            raw_deleted = args.get('deleted', [])
+            need(type(merge_with_active) is bool and type(replace_all) is bool and type(dry_run) is bool,
+                 'harness_submit merge_with_active, replace_all, and dry_run must be booleans')
+            need(not (merge_with_active and replace_all),
+                 'harness_submit cannot combine merge_with_active:true with replace_all:true')
+            need(type(raw_deleted) is list and all(type(p) is str for p in raw_deleted),
+                 'harness_submit deleted must be a list of relative POSIX paths')
+            for p in raw_deleted:
+                harness_relative(p)
+            deleted_set = set(raw_deleted)
+            need(len(deleted_set) == len(raw_deleted), 'harness_submit deleted contains duplicate paths')
+            need(deleted_set.isdisjoint(args['files'].keys()),
+                 'harness_submit path cannot appear in both files and deleted')
+
+            submitted_bytes = {k: v.encode('utf-8') for k, v in args['files'].items()}
+            active_snap = self.lineage.active()
+            active_files = dict(active_snap.items)
+            active_load = active_snap.manifest['load']
+            load_categories = ('prompts', 'skills', 'extensions', 'workflows', 'memory')
+
+            if merge_with_active:
+                raw_load = args.get('load', {})
+                need(type(raw_load) is dict and set(raw_load) <= set(load_categories),
+                     'invalid Harness load layout: in merge_with_active mode, load may contain a subset of {prompts, skills, extensions, workflows, memory}')
+                for cat, seq in raw_load.items():
+                    need(isinstance(seq, list) and all(type(x) is str for x in seq) and len(set(seq)) == len(seq),
+                         f'invalid Harness load.{cat}: must be an ordered, duplicate-free list of relative file paths')
+                final_files = {k: v for k, v in active_files.items() if k not in deleted_set}
+                final_files.update(submitted_bytes)
+                final_load = {}
+                for cat in load_categories:
+                    merged_list = [p for p in active_load.get(cat, ()) if p not in deleted_set]
+                    for p in raw_load.get(cat, ()):
+                        if p not in merged_list:
+                            merged_list.append(p)
+                    final_load[cat] = merged_list
+                candidate_snap = Snapshot.make(final_files, final_load, self.lineage.runtime)
+            else:
+                need('load' in args,
+                     'invalid Harness upload: expected {paths:[relative files under /scratch/harness/{prompts,skills,extensions,workflows,memory,deps}/], load:{prompts,skills,extensions,workflows,memory}}')
+                candidate_snap = Snapshot.make(submitted_bytes, args['load'], self.lineage.runtime)
+                omitted = sorted(set(active_files) - set(submitted_bytes) - deleted_set)
+                if omitted and not replace_all:
+                    reason = (
+                        f'Blocked accidental Harness file loss: submission omits {len(omitted)} of '
+                        f'{len(active_files)} active Harness file(s) from {active_snap.identity[:12]}. '
+                        'Pass merge_with_active:true to update/add files while preserving untouched active files, '
+                        'list intentional removals in deleted:[...], or pass replace_all:true for a full replacement.'
+                    )
+                    if dry_run:
+                        return 200, dict(
+                            dry_run=True,
+                            would_reject_omission=True,
+                            active_harness=active_snap.identity,
+                            active_file_count=len(active_files),
+                            submitted_file_count=len(submitted_bytes),
+                            omitted_active_files=omitted[:64],
+                            omitted_active_file_count=len(omitted),
+                            reason=reason,
+                        )
+                    self._event(
+                        'harness_submit_omission_blocked',
+                        active_harness=active_snap.identity,
+                        active_file_count=len(active_files),
+                        submitted_file_count=len(submitted_bytes),
+                        omitted_active_file_count=len(omitted),
+                        omitted_active_files=omitted[:64],
+                    )
+                    return 409, dict(
+                        status='harness_omitted_active_files',
+                        active_harness=active_snap.identity,
+                        active_file_count=len(active_files),
+                        submitted_file_count=len(submitted_bytes),
+                        omitted_active_files=omitted[:64],
+                        omitted_active_file_count=len(omitted),
+                        reason=reason,
+                    )
+                final_files = submitted_bytes
+                final_load = args['load']
+
+            added = sorted(set(final_files) - set(active_files))
+            removed = sorted(set(active_files) - set(final_files))
+            modified = sorted(p for p in (set(final_files) & set(active_files)) if final_files[p] != active_files[p])
+            if dry_run:
+                return 200, dict(
+                    dry_run=True,
+                    would_submit_version=candidate_snap.identity,
+                    parent_active=active_snap.identity,
+                    file_count=len(final_files),
+                    added_files=added[:64],
+                    modified_files=modified[:64],
+                    removed_files=removed[:64],
+                    added_file_count=len(added),
+                    modified_file_count=len(modified),
+                    removed_file_count=len(removed),
+                    merged_with_active=merge_with_active,
+                )
+            version = self.lineage.submit(MODE, final_files, final_load)
+            self._event(
+                op,
+                version=version,
+                parent_active=active_snap.identity,
+                file_count=len(final_files),
+                merged_with_active=merge_with_active,
+                added_file_count=len(added),
+                modified_file_count=len(modified),
+                removed_file_count=len(removed),
+            )
+            return 200, dict(
+                version=version,
+                parent_active=active_snap.identity,
+                file_count=len(final_files),
+                added_files=added[:64],
+                modified_files=modified[:64],
+                removed_files=removed[:64],
+                merged_with_active=merge_with_active,
+            )
         if op == 'harness_activate':
             need(set(args) == {'version', 'expected'},
                  'harness_activate requires {version:<submitted sha256>, expected:<current active sha256 from harness_status or facts>}')
@@ -1978,7 +2279,14 @@ class Run:
             return 200, row
         if op == 'harness_status':
             need(not args, 'harness_status takes no arguments')
-            return 200, dict(active=self.lineage.active().identity, versions=self.lineage.catalogue())
+            active_snap = self.lineage.active()
+            active_paths = sorted(dict(active_snap.items))
+            return 200, dict(
+                active=active_snap.identity,
+                active_file_count=len(active_paths),
+                active_files=active_paths,
+                versions=self.lineage.catalogue(),
+            )
         if op == 'facts':
             need(not args, 'facts takes no arguments')
             if isinstance(self.research, WebResearch):
@@ -2087,6 +2395,8 @@ class Run:
                             native_loader='GB10 loads sgl_kernel/sm100/common_ops.abi3.so; single-arch sm100 incremental builds are active',
                             build_args={'build_type': 'Release|RelWithDebInfo', 'jobs': '1..16'},
                             cmake_editable=True,
+                            semantic_dedup='candidate_submit canonicalizes ee_runtime.json defaults/base-launch args and Python AST comments/docstrings; semantically identical candidates with a different hash are rejected with 409 semantic_duplicate_candidate (no-free-redraws)',
+                            harness_guard='harness_submit rejects omitting active Harness files with 409 harness_omitted_active_files; use merge_with_active:true (with optional deleted:[...]) for incremental updates, or replace_all:true for full replacement',
                             error_diagnostics='failed develop_build returns error_summary and error_artifact (read full sanitized log via artifact_query view="read")',
                             sampling_diagnostics='incomplete milestone sampling returns phase, failure_type, observed_samples, optional timeout_seconds, error_summary, and error_artifact (read full sanitized log via artifact_query view="read" or history_artifact_read)',
                         ),
