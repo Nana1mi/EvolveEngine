@@ -5,7 +5,7 @@ import { GridComponent, LegendComponent, MarkLineComponent, TooltipComponent } f
 import { SVGRenderer } from 'echarts/renderers'
 import { Activity, ChartNoAxesCombined } from 'lucide-react'
 import {
-  axisList, compact, has, metricList, reference, short, xformat, xvalue, yformat, yvalue,
+  axisList, compact, confirmedYValue, has, metricList, reference, short, tierLabel, xformat, xvalue, yformat, yvalue,
   type Axis, type ContextPoint, type Metric, type Point,
 } from './model'
 
@@ -26,28 +26,66 @@ export function Curve({ points, selected, metric, axis, scene, onSelect, deliver
   const count = data.length
   const boundedInfra = count ? infrastructure.filter(m => m.x >= data[0].x && m.x <= data.at(-1)!.x) : []
   const infraRevision = JSON.stringify(boundedInfra)
-  const revision = JSON.stringify(data.map(({ x, y, p }) => [x, y, p.id, p.iteration, p.index, p.pair, p.provisional, p.source_run, reference(p, metric, scene)]))
+  const revision = JSON.stringify(data.map(({ x, y, p }) => [
+    x, y, p.id, p.iteration, p.index, p.pair, p.provisional, p.certification_tier, p.is_regression,
+    p.confirmed_aggregate, p.source_run, reference(p, metric, scene),
+  ]))
 
   useEffect(() => {
     if (!container.current || count === 0) return
     const chart = init(container.current, undefined, { renderer: 'svg' })
+    const dotColor = (p: Point) => {
+      if (p.certification_tier === 'nominated') return '#f5c451'
+      if (p.certification_tier === 'confirmed') return '#3dd68c'
+      if (p.is_regression) return '#1a2333'
+      return '#5ba8c7'
+    }
+    const dotBorder = (p: Point) => {
+      if (p.id === selected) return '#ffffff'
+      if (p.certification_tier === 'nominated') return '#ffe89e'
+      if (p.certification_tier === 'confirmed') return '#a7f3d0'
+      if (p.is_regression) return '#b86b82'
+      return '#101c2b'
+    }
     const marks = data.map(({ x, y, p }) => ({
       name: p.id,
       value: [x, y],
-      symbolSize: p.id === selected ? 16 : p.id === delivered ? 13 : 9,
+      symbolSize: p.id === selected ? 16 : p.certification_tier === 'nominated' || p.id === delivered ? 13 : p.certification_tier === 'confirmed' ? 11 : p.is_regression ? 8 : 9,
       itemStyle: {
-        color: p.id === selected ? '#58ecd2' : p.id === delivered ? '#cfb9ff' : '#5ba8c7',
-        borderColor: p.id === selected ? '#d1fff8' : '#101c2b',
-        borderWidth: p.id === selected ? 2 : 1,
+        color: dotColor(p),
+        borderColor: dotBorder(p),
+        borderWidth: p.id === selected ? 2.5 : p.certification_tier === 'nominated' || p.is_regression ? 1.8 : 1.2,
       },
       label: p.id === selected ? {
         show: true, position: 'top', formatter: `E${p.iteration}`, color: '#defdf7', fontSize: 11,
         padding: [4, 8], backgroundColor: '#193b42', borderRadius: 5, distance: 9,
       } : undefined,
     }))
-    let best = config.high ? -Infinity : Infinity
-    const bestLine = data.map(({ x, y }) => [x, best = config.high ? Math.max(best, y) : Math.min(best, y)])
+    const better = (a: number, b: number) => config.high ? Math.max(a, b) : Math.min(a, b)
+    let obsBest = config.high ? -Infinity : Infinity
+    const observedLine: [number, number][] = []
+    for (const { x, y, p } of data) {
+      if (!p.is_regression) {
+        obsBest = better(obsBest, y)
+      }
+      if (Number.isFinite(obsBest)) {
+        observedLine.push([x, obsBest])
+      }
+    }
+
     const base = data.flatMap(({ x, p }) => { const r = reference(p, metric, scene); return has(r) ? [[x, r]] : [] })
+    const initRef = base.length ? base[0][1] : undefined
+    let confBest = has(initRef) ? initRef : (config.high ? -Infinity : Infinity)
+    const confirmedLine: [number, number][] = []
+    for (const { x, p } of data) {
+      const cy = confirmedYValue(p, metric, scene)
+      if (has(cy)) {
+        confBest = better(confBest, cy)
+      }
+      if (Number.isFinite(confBest)) {
+        confirmedLine.push([x, confBest])
+      }
+    }
     const same = count === 1 || data.at(-1)?.x === data[0].x
     const opt: EChartsCoreOption = {
       animation: false,
@@ -76,7 +114,8 @@ export function Curve({ points, selected, metric, axis, scene, onSelect, deliver
           const p = data.find(d => d.p.id === params.name)?.p
           if (!p) return ''
           const runMeta = p.source_run ? `<br>Run: ${p.source_run}${p.recorded_scoring ? ` · ${p.recorded_scoring.replace('workbuddy-agent-serving-', '')}` : ''}` : ''
-          return `<b>Engine E${p.iteration}</b> · ${short(p.engine)}<br>${yformat(params.value[1], config.unit)} · ${xformat(params.value[0], axis)}${runMeta}<br>Paired measurement #${p.pair ?? '—'} · Click to inspect diff & trace`
+          const tierTxt = p.is_regression ? '跌穿地板 (Regression)' : tierLabel[p.certification_tier ?? 'provisional']
+          return `<b>Engine E${p.iteration}</b> · ${short(p.engine)}<br><b>${tierTxt}</b><br>${yformat(params.value[1], config.unit)} · ${xformat(params.value[0], axis)}${runMeta}<br>Paired measurement #${p.pair ?? '—'} · Click to inspect diff & trace`
         },
       },
       series: [
@@ -86,9 +125,13 @@ export function Curve({ points, selected, metric, axis, scene, onSelect, deliver
           symbol: 'none', silent: true, z: 1, lineStyle: { color: '#b1a1e3', width: 1, type: 'dashed' },
         },
         {
-          type: 'line', name: 'Observed best', data: bestLine, silent: true, step: 'end', symbol: 'none',
-          lineStyle: { color: '#55dcca', width: 2 },
-          areaStyle: { color: { type: 'linear', x: 0, y: 0, x2: 0, y2: 1, colorStops: [{ offset: 0, color: 'rgba(64,216,197,.16)' }, { offset: 1, color: 'rgba(64,216,197,0)' }] } },
+          type: 'line', name: 'Observed best', data: observedLine, silent: true, step: 'end', symbol: 'none', z: 2,
+          lineStyle: { color: '#5ba8c7', width: 1.8, type: 'dashed' },
+        },
+        {
+          type: 'line', name: 'Confirmed best', data: confirmedLine, silent: true, step: 'end', symbol: 'none', z: 3,
+          lineStyle: { color: '#3dd68c', width: 2.6 },
+          areaStyle: { color: { type: 'linear', x: 0, y: 0, x2: 0, y2: 1, colorStops: [{ offset: 0, color: 'rgba(61,214,140,.18)' }, { offset: 1, color: 'rgba(61,214,140,0)' }] } },
         },
         {
           type: 'scatter', name: 'Measured', data: marks, z: 5, emphasis: { scale: 1.28 },
@@ -180,5 +223,16 @@ export function ContextGrowthChart({ points }: { points: ContextPoint[] }) {
 }
 
 export function CurveLegend() {
-  return <div className="legend"><span><i className="solid-line" />Observed best</span><span><i className="dot measured" />Measured (click to inspect)</span><span><i className="dash-line" />Paired E0</span><span><Activity size={14} />Development only</span></div>
+  return (
+    <div className="legend">
+      <span><i className="confirmed-line" />Confirmed best (认证曲线)</span>
+      <span><i className="observed-line" />Observed best (观测前沿)</span>
+      <span><i className="dash-line" />Paired E0</span>
+      <span><i className="dot dot-gray" />灰色：未评测</span>
+      <span><i className="dot dot-blue" />蓝色：Pair 1 暂定</span>
+      <span><i className="dot dot-green" />绿色：正式认证</span>
+      <span><i className="dot dot-gold" />金色：提名通过</span>
+      <span><Activity size={14} />Development only</span>
+    </div>
+  )
 }

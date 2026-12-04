@@ -430,6 +430,7 @@ class _RunIndex:
         self.notes: list[dict] = []
         self.note_by_id: dict[str, dict] = {}
         self.events: list[dict] = []
+        self.supplemental_by_ev: dict[str, list[dict]] = {}
         self.segments: list[dict] = []
         self.trace_entries: dict[str, dict] = {}  # f"{run_id}:seg{s}:seq{q}" -> compact record
         self.trace_by_seg: dict[int, list[dict]] = {}
@@ -442,7 +443,12 @@ class _RunIndex:
             self.artifacts[ident] = record
         else:
             # Prefer richer content when merging trace reads or duplicate keys
-            if not self.artifacts[ident].get('_text') and record.get('_text'):
+            old = self.artifacts[ident]
+            if (not old.get('_text') and record.get('_text')) or (
+                old.get('kind') == 'sampling_error_summary'
+                and record.get('kind') == 'sampling_error_log'
+                and record.get('_text')
+            ):
                 self.artifacts[ident] = record
 
     def _build(self) -> None:
@@ -482,7 +488,9 @@ class _RunIndex:
                 )
             raw_jobs = [dict(j) for j in st.jobs]
             raw_events = [dict(ev) for ev in st.events]
+            sup_diags = [dict(s) for s in getattr(st, 'supplemental_sampling_diagnostics', ())]
         self._ingest_jobs_and_events(raw_jobs, raw_events)
+        self._index_supplemental_diagnostics(sup_diags)
         if self.live_trace_dir is not None and self.live_trace_dir.is_dir():
             self._trace_dir = self.live_trace_dir
 
@@ -573,6 +581,11 @@ class _RunIndex:
             raw_events = res_doc['events']
 
         self._ingest_jobs_and_events(raw_jobs, raw_events)
+        sup_doc = _read_json_capped(run_dir / 'supplemental-diagnostics.json', cap=1 << 20)
+        if sup_doc is None and run_dir != self.root:
+            sup_doc = _read_json_capped(self.root / 'supplemental-diagnostics.json', cap=1 << 20)
+        if isinstance(sup_doc, dict) and sup_doc.get('schema') == 'level3-supplemental-sampling-diagnostics-v1' and isinstance(sup_doc.get('entries'), list):
+            self._index_supplemental_diagnostics(sup_doc['entries'])
         for cand_trace in (self.root / 'trace', run_dir / 'trace'):
             if cand_trace.is_dir() and not cand_trace.is_symlink():
                 self._trace_dir = cand_trace
@@ -587,6 +600,7 @@ class _RunIndex:
             'harness_submit', 'harness_activate', 'stage_proposal', 'exploration_paused',
             'external_protocol_change_notice', 'external_infrastructure_update',
             'business_best_updated', 'stagnation_notice',
+            'milestone_sampling', 'sampling_diagnostic_supplement_imported',
         })
         ev_idx = 0
         for ev in raw_events:
@@ -671,6 +685,73 @@ class _RunIndex:
                         bytes=len(err_text.encode('utf-8')),
                         _text=sanitize_text(err_text, self.extra_secrets),
                     ))
+            if op == 'develop_quality' and isinstance(data.get('challenge'), dict) and (
+                data.get('error_summary') or data.get('error_artifact') or j.get('status') == 'insufficient_evidence'
+            ):
+                err_text = str(data.get('error_summary') or '')
+                if not err_text and j.get('status') == 'insufficient_evidence':
+                    ch = data.get('challenge') or {}
+                    err_text = (
+                        f"milestone={ch.get('milestone')} stage={ch.get('stage')} role={ch.get('role')} "
+                        f"status=insufficient_evidence decision={data.get('decision')}"
+                    )
+                if err_text:
+                    aid = data.get('error_artifact') if isinstance(data.get('error_artifact'), str) else f'{jid}:sampling_error'
+                    self._add_artifact(aid, dict(
+                        identity=aid,
+                        kind='sampling_error_summary',
+                        run_id=self.run_id,
+                        segment=seg,
+                        job_id=jid,
+                        engine=j.get('engine'),
+                        evidence=ev_sha,
+                        label=f'sampling error summary ({jid}, engine {str(j.get("engine"))[:10]})',
+                        bytes=len(err_text.encode('utf-8')),
+                        _text=sanitize_text(err_text, self.extra_secrets),
+                    ))
+
+    def _index_supplemental_diagnostics(self, entries: list[dict]) -> None:
+        if not entries:
+            return
+        for idx, entry in enumerate(entries, 1):
+            if not isinstance(entry, dict):
+                continue
+            pub_text = entry.get('public_log_text')
+            aid = entry.get('error_artifact')
+            if not isinstance(pub_text, str) or not isinstance(aid, str) or not _HEX64.fullmatch(aid):
+                continue
+            if digest(pub_text.encode('utf-8')) != aid:
+                continue
+            clean_text = sanitize_text(pub_text, self.extra_secrets)
+            eng = entry.get('engine')
+            ev = entry.get('evidence')
+            mark = entry.get('milestone') or 'sampling'
+            self._add_artifact(aid, dict(
+                identity=aid,
+                kind='sampling_error_log',
+                run_id=self.run_id,
+                segment=0,
+                engine=eng,
+                evidence=ev,
+                label=f'sampling error log ({mark}, engine {str(eng)[:10]}, supplemental)',
+                bytes=len(clean_text.encode('utf-8')),
+                _text=clean_text,
+            ))
+            ev_meta = {k: v for k, v in entry.items() if k != 'public_log_text'}
+            if isinstance(ev, str) and ev:
+                bucket = self.supplemental_by_ev.setdefault(ev, [])
+                if not any(existing.get('error_artifact') == aid for existing in bucket):
+                    bucket.append(sanitize_obj(dict(
+                        **ev_meta,
+                        read_hint={'operation': 'history_artifact_read', 'arguments': {'identity': aid}},
+                    ), self.extra_secrets))
+            self.events.append(dict(
+                id=f'{self.run_id}:supplement:{idx}',
+                run_id=self.run_id,
+                segment=0,
+                operation='sampling_diagnostic_supplement',
+                data=sanitize_obj(ev_meta, self.extra_secrets),
+            ))
 
     def _compute_build_summaries(self) -> None:
         if not self.scoring_policy:
@@ -1502,6 +1583,14 @@ class HistoricalArchive:
                     if cand_id in r.job_by_id:
                         found = (r, r.job_by_id[cand_id])
                         break
+                # Allow >=8-char hex prefix match on receipt evidence SHA-256
+                if _HEX_PREFIX.fullmatch(ident.lower()):
+                    low = ident.lower()
+                    cands = [r.job_by_ev[ev] for ev in r.job_by_ev if ev.startswith(low)]
+                    if len(cands) == 1:
+                        found = (r, cands[0])
+                        break
+                    _need(len(cands) <= 1, f'ambiguous job evidence prefix {ident!r}: provide more hex chars')
             _need(found is not None, f'historical job not found: {ident!r}')
             r, j = found
             rec_build_sum = r.build_summaries.get((j.get('engine'), j.get('build')))
@@ -1513,6 +1602,16 @@ class HistoricalArchive:
                 )
                 if single_rescore is not None else None
             )
+            ev_sha = j.get('evidence')
+            matched_sups: list[dict] = []
+            if isinstance(ev_sha, str) and ev_sha:
+                seen_art: set[str] = set()
+                for run_idx in (r, *runs):
+                    for sup in run_idx.supplemental_by_ev.get(ev_sha, ()):
+                        s_aid = sup.get('error_artifact')
+                        if s_aid not in seen_art:
+                            seen_art.add(s_aid)
+                            matched_sups.append(sup)
             full_doc = dict(
                 immutable_archive=True,
                 job_id=j['_job_id'],
@@ -1525,13 +1624,14 @@ class HistoricalArchive:
                 screen_mode=bool(j.get('screen_mode')),
                 measurement_pair=j.get('measurement_pair'),
                 node_ms=j.get('node_ms'),
-                evidence=j.get('evidence'),
+                evidence=ev_sha,
                 recorded_protocol_version=j.get('_recorded_protocol_version'),
                 performance=j.get('performance'),
                 screen_vs_frozen_e0=j.get('screen_vs_frozen_e0'),
                 recorded_build_summary=rec_build_sum,
                 current_protocol_rescore=cur_rescore,
                 data=sanitize_obj(j.get('data') or {}, self.extra_secrets),
+                **({'supplemental_diagnostics': matched_sups} if matched_sups else {}),
             )
             text = json.dumps(sanitize_obj(full_doc, self.extra_secrets), indent=2, ensure_ascii=False)
             page = _paginate_text(text, offset, limit)
@@ -1539,9 +1639,10 @@ class HistoricalArchive:
                 kind='job', id=j['_job_id'], run_id=r.run_id, segment=j['_segment'],
                 engine=j.get('engine'), build=j.get('build'), operation=j.get('operation'),
                 status=j.get('status'), recorded_protocol_version=j.get('_recorded_protocol_version'),
-                evidence=j.get('evidence'),
+                evidence=ev_sha,
                 recorded_build_summary=rec_build_sum,
                 current_protocol_rescore=cur_rescore,
+                **({'supplemental_diagnostics': matched_sups} if matched_sups else {}),
                 **page,
             ), self.extra_secrets)
 
@@ -1732,6 +1833,15 @@ class HistoricalArchive:
                         if kind_filter is None or art.get('kind') == kind_filter:
                             matched = art
                             break
+                if matched is None:
+                    ev_cands = [
+                        r.artifacts[aid] for aid in r.artifact_order
+                        if r.artifacts[aid].get('evidence') == ident
+                        and (kind_filter is None or r.artifacts[aid].get('kind') == kind_filter)
+                    ]
+                    if ev_cands:
+                        ev_cands.sort(key=lambda a: 0 if a.get('kind') == 'sampling_error_log' else 1)
+                        matched = ev_cands[0]
                 if matched is not None:
                     break
 

@@ -86,6 +86,10 @@ main { max-width: 1720px; margin: auto; padding: 26px clamp(16px, 2.6vw, 36px) 2
 .badge.warn { background: #382d24; border-color: #534130; color: #f3c486; }
 .badge.bad { background: #382533; border-color: #5f3546; color: #f9a0b8; }
 .badge.violet { background: #2c2740; border-color: #4a3c62; color: #dac8ff; }
+.badge.tier-gray { background: #1a2330; border-color: #344459; color: #94a5bb; }
+.badge.tier-blue { background: #12293e; border-color: #295278; color: #7ac6ed; }
+.badge.tier-green { background: #0f3326; border-color: #23684b; color: #5ce8a4; }
+.badge.tier-gold { background: #372c12; border-color: #7c6122; color: #f9d46b; }
 
 .card { min-width: 0; background: var(--card); border: 1px solid var(--edge); border-radius: 12px; box-shadow: 0 3px 15px #03071122; }
 .stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 13px; margin-bottom: 14px; }
@@ -136,9 +140,14 @@ main { max-width: 1720px; margin: auto; padding: 26px clamp(16px, 2.6vw, 36px) 2
 .curve-empty { height: 260px; display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 7px; color: var(--muted); text-align: center; padding: 15px; }
 .legend { display: flex; flex-wrap: wrap; gap: 8px 15px; align-items: center; margin: 0 16px 12px; color: #b3c1d2; font-size: 10.5px; }
 .legend span { display: inline-flex; align-items: center; gap: 5px; }
-.solid-line, .dash-line { display: inline-block; width: 15px; border-top: 2px solid var(--teal); }
+.solid-line, .dash-line, .confirmed-line, .observed-line { display: inline-block; width: 16px; border-top: 2px solid var(--teal); }
+.confirmed-line { border-top: 2.5px solid #3dd68c; }
+.observed-line { border-top: 2px dashed #5ba8c7; }
 .dash-line { border-top: 1px dashed var(--violet); }
-.measured { color: #5ba8c7; }
+.measured, .dot-blue { color: #5ba8c7; }
+.dot-gray { color: #7f91a8; }
+.dot-green { color: #3dd68c; }
+.dot-gold { color: #f5c451; }
 .tracks { border-top: 1px solid var(--rule); padding: 10px 16px 7px; }
 .track { display: grid; grid-template-columns: 128px minmax(20px, 1fr) auto; align-items: center; gap: 8px; min-height: 24px; color: #b9c6d6; font-size: 10.5px; }
 .track span { display: flex; align-items: center; gap: 6px; }

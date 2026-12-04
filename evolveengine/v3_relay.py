@@ -3,13 +3,65 @@ import base64
 from http.server import BaseHTTPRequestHandler
 import json
 import os
+import socket
 import socketserver
 import sys
-from threading import Lock
+from threading import Lock, Thread
 
 IN_LIMIT=512*1024
 OUT_LIMIT=6*1024*1024
 SOCKET_IDLE_SECONDS=390
+EGRESS_IDLE_SECONDS=300
+
+
+def _pump(src, dst):
+    try:
+        while data := src.recv(65536):
+            dst.sendall(data)
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+    except OSError:
+        pass
+
+
+def _start_egress_bridge():
+    target = os.environ.get('EE_RELAY_EGRESS_PROXY', '').strip()
+    if not target:
+        return None
+    host, sep, port_raw = target.rpartition(':')
+    port = int(port_raw) if sep and port_raw.isdigit() else 0
+    if not host or not (1 <= port <= 65535):
+        raise ValueError('invalid relay egress proxy target')
+
+    class EgressHandler(socketserver.BaseRequestHandler):
+        def handle(self):
+            upstream = None
+            try:
+                upstream = socket.create_connection((host, port), timeout=15)
+                self.request.settimeout(EGRESS_IDLE_SECONDS)
+                upstream.settimeout(EGRESS_IDLE_SECONDS)
+                t = Thread(target=_pump, args=(upstream, self.request), daemon=True)
+                t.start()
+                _pump(self.request, upstream)
+                t.join(timeout=5)
+            except OSError:
+                pass
+            finally:
+                if upstream is not None:
+                    try:
+                        upstream.close()
+                    except OSError:
+                        pass
+
+    class EgressServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+        daemon_threads = True
+
+    srv = EgressServer('/gate/egress.sock', EgressHandler)
+    os.chmod('/gate/egress.sock', 0o666)
+    Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
 
 
 def main():
@@ -75,6 +127,7 @@ def main():
                 self.close_connection=True
     class Server(socketserver.ThreadingMixIn,socketserver.UnixStreamServer):
         daemon_threads=True
+    _start_egress_bridge()
     server=Server('/gate/gateway.sock',Handler);os.chmod('/gate/gateway.sock',0o666)
     sys.stdout.buffer.write(b'{"ready":true}\n');sys.stdout.buffer.flush();server.serve_forever()
 

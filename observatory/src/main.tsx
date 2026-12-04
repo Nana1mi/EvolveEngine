@@ -9,9 +9,9 @@ import {
 import { Curve, CurveLegend } from './chart'
 import { Badge, Drop, Empty, GuardrailStrip, Hash, KeyValues, Section, Stat, W5ComparisonCard, statusStyle } from './components'
 import {
-  axisList, compact, duration, eventLabel, has, isWorkBuddyV2, metricList, num, pct,
-  ratioKeysFor, sceneKeysFor, short, sourceName, timestamp, words, xvalue, yuan, yvalue,
-  type Axis, type EventRow, type Metric, type Point, type RunInfo, type Snapshot,
+  axisList, compact, confirmedYValue, duration, eventLabel, has, isWorkBuddyV2, metricList, num, pct,
+  ratioKeysFor, sceneKeysFor, short, sourceName, tierLabel, tierShortLabel, tierTone, timestamp, words, xvalue, yuan, yvalue,
+  type Axis, type CertificationTier, type EventRow, type Metric, type Point, type RunInfo, type Snapshot,
 } from './model'
 import { CandidateDetailView, HarnessPageView, ResearchPageView, TracePageView } from './views'
 import './styles.css'
@@ -145,17 +145,21 @@ function PointTable({ data, selected, onClick, onOpenCandidate }: {
   return (
     <div className="table-scroll">
       <table className="table">
-        <thead><tr><th>Engine / measurement</th><th>Score</th>{rKeys.map(k => <th key={k}>{k}</th>)}<th>Wall</th><th>Detail</th></tr></thead>
+        <thead><tr><th>Engine / measurement</th><th>State</th><th>Score</th>{rKeys.map(k => <th key={k}>{k}</th>)}<th>Wall</th><th>Detail</th></tr></thead>
         <tbody>
-          {[...data.points].reverse().map(p => (
-            <tr key={p.id} className={selected === p.id ? 'row-selected' : ''}>
-              <td><button className="event-link" onClick={() => onClick(p.id)}><span className="event-mark verified"><GitBranch size={14} /></span><span><strong>E{p.iteration} · {p.origin === 'operator_replay' ? 'Replay' : `Pair ${p.pair ?? '—'}`}</strong><small className="mono">{short(p.engine)}</small></span></button></td>
-              <td className="mono ink">{has(p.aggregate) ? `${num(p.aggregate, 3)}×` : '—'}</td>
-              {rKeys.map(k => <td className="mono" key={k}>{has(p.ratios[k]) ? `${num(p.ratios[k], 3)}×` : '—'}</td>)}
-              <td className="mono">{duration(p.resources?.wall_ms)}</td>
-              <td><button className="text-button" onClick={() => onOpenCandidate(p.engine)}>Diff & Trace <ArrowRight size={13} /></button></td>
-            </tr>
-          ))}
+          {[...data.points].reverse().map(p => {
+            const tier: CertificationTier = p.certification_tier ?? 'provisional'
+            return (
+              <tr key={p.id} className={selected === p.id ? 'row-selected' : ''}>
+                <td><button className="event-link" onClick={() => onClick(p.id)}><span className="event-mark verified"><GitBranch size={14} /></span><span><strong>E{p.iteration} · {p.origin === 'operator_replay' ? 'Replay' : `Pair ${p.pair ?? '—'}`}</strong><small className="mono">{short(p.engine)}</small></span></button></td>
+                <td><Badge tone={p.is_regression ? 'bad' : tierTone[tier]}>{p.is_regression ? 'Regression' : tierShortLabel[tier]}</Badge></td>
+                <td className="mono ink">{has(p.aggregate) ? `${num(p.aggregate, 3)}×` : '—'}</td>
+                {rKeys.map(k => <td className="mono" key={k}>{has(p.ratios[k]) ? `${num(p.ratios[k], 3)}×` : '—'}</td>)}
+                <td className="mono">{duration(p.resources?.wall_ms)}</td>
+                <td><button className="text-button" onClick={() => onOpenCandidate(p.engine)}>Diff & Trace <ArrowRight size={13} /></button></td>
+              </tr>
+            )
+          })}
         </tbody>
       </table>
     </div>
@@ -192,13 +196,14 @@ function Inspector({ point, row, snapshot, onNavigate, onOpenCandidate, dismiss 
       ) : point ? (
         <div className="inspector-content">
           <div className="inline-badges">
-            <Badge tone={point.provisional ? 'warn' : 'good'}>{point.provisional ? 'Weight audit pending' : 'Development receipt'}</Badge>
-            {summary && <Badge tone={statusStyle(summary.status)}>{summary.pairs}/{summary.minimum_pairs} pairs</Badge>}
-            {snapshot.delivery?.engine === point.engine && <Badge tone="violet">Agent selected</Badge>}
+            <Badge tone={point.is_regression ? 'bad' : tierTone[summary?.certification_tier ?? point.certification_tier ?? 'provisional']}>
+              {point.is_regression ? '跌穿地板 (Regression)' : tierLabel[summary?.certification_tier ?? point.certification_tier ?? 'provisional']}
+            </Badge>
+            {summary && <Badge tone={statusStyle(summary.status)}>{words(summary.status)} · {summary.pairs}/{summary.minimum_pairs} pairs</Badge>}
           </div>
           <div className="inspector-value">
             <strong>{num(point.aggregate, 3)}<em>{has(point.aggregate) ? '×' : ''}</em></strong>
-            <span>vs. paired E0 · {summary?.ci_available ? '6+ pairs (95% CI available)' : 'single paired point ratio'}</span>
+            <span>vs. paired E0 · {summary?.ci_available ? '95% CI (≥6 pairs)' : summary?.interval_kind === 'range' ? `${summary.pairs}-pair range [min, max]` : 'single paired point ratio'}</span>
           </div>
           <button className="primary-cta" onClick={() => onOpenCandidate(point.engine)}>
             <FileDiff size={15} /><span>查看代码 Diff · 质检 · 对话</span><ArrowRight size={14} />
@@ -217,7 +222,7 @@ function Inspector({ point, row, snapshot, onNavigate, onOpenCandidate, dismiss 
           ) : (
             <div className="scenes">
               {rKeys.map(s => {
-                const ci = summary?.ci_available ? summary.intervals?.[s] : undefined
+                const ci = summary?.interval_kind ? summary.intervals?.[s] : undefined
                 return (
                   <div key={s}>
                     <div><b>{s}</b><small className="mono">{ci ? `[${ci[0].toFixed(3)}, ${ci[1].toFixed(3)}]` : has(point.scenes[s]?.output_toks_per_s) ? `${num(point.scenes[s].output_toks_per_s, 1)} tok/s` : ''}</small></div>
@@ -391,11 +396,22 @@ function App() {
   const m = metricList.find(v => v.key === metric)!
   const activeScenes = metric === 'ratio' ? ratioKeysFor(s) : sceneKeysFor(s)
   const effectiveScene = activeScenes.includes(scene) ? scene : activeScenes[0]
-  const best = chartData.filter(pt => has(yvalue(pt, metric, effectiveScene))).reduce<Point | undefined>((acc, pt) =>
+  const best = chartData.filter(pt => !pt.is_regression && has(yvalue(pt, metric, effectiveScene))).reduce<Point | undefined>((acc, pt) =>
     !acc || (m.high ? Number(yvalue(pt, metric, effectiveScene)) > Number(yvalue(acc, metric, effectiveScene)) : Number(yvalue(pt, metric, effectiveScene)) < Number(yvalue(acc, metric, effectiveScene))) ? pt : acc, undefined)
+  const confirmedBestPt = chartData.filter(pt => has(confirmedYValue(pt, metric, effectiveScene))).reduce<Point | undefined>((acc, pt) =>
+    !acc || (m.high ? Number(confirmedYValue(pt, metric, effectiveScene)) > Number(confirmedYValue(acc, metric, effectiveScene)) : Number(confirmedYValue(pt, metric, effectiveScene)) < Number(confirmedYValue(acc, metric, effectiveScene))) ? pt : acc, undefined)
+  const tierCounts = useMemo(() => {
+    const c = { nominated: 0, confirmed: 0, provisional: 0, unmeasured: 0 }
+    for (const v of (s?.versions ?? [])) {
+      if (v.id === s?.baseline) continue
+      const t = v.certification_tier ?? 'unmeasured'
+      c[t] += 1
+    }
+    return c
+  }, [s?.versions, s?.baseline])
   const events = s?.events ?? []
   const sessions = new Set(events.map(e => e.session).filter(has))
-  const summaryEvents = events.filter(e => ['comparison', 'operator_measurement', 'engine_registered', 'harness_submit', 'harness_activate', 'delivery', 'run_settlement', 'checkpoint_saved', 'pause', 'resume', 'infrastructure_change', 'protocol_transition', 'external_protocol_change_notice', 'inherited_evidence_imported', 'seed_candidate_inherited', 'build_certified', 'historical_best_recorded'].includes(e.kind) || e.failure)
+  const summaryEvents = events.filter(e => ['comparison', 'operator_measurement', 'engine_registered', 'harness_submit', 'harness_activate', 'delivery', 'stage_proposal', 'business_best_updated', 'run_settlement', 'checkpoint_saved', 'pause', 'resume', 'infrastructure_change', 'protocol_transition', 'external_protocol_change_notice', 'inherited_evidence_imported', 'seed_candidate_inherited', 'build_certified', 'historical_best_recorded'].includes(e.kind) || e.failure)
   const traceEngine = selectedRow?.engine ?? p?.engine ?? candidateEngine
   const scoped = (rows: EventRow[]) => scope && traceEngine ? rows.filter(e => e.engine === traceEngine) : rows
   const chartAxisOptions = axisList.map(a => ({ ...a, disabled: a.key !== 'index' && !visible.some(pt => has(xvalue(pt, a.key))) }))
@@ -458,8 +474,13 @@ function App() {
             <>
               {page === 'overview' && <>
                 <div className="stats">
-                  <Stat icon={Cpu} label="Engine versions" value={s.versions.length} hint={s.delivery ? `Agent decision: ${short(s.delivery.engine)}` : 'No explicit delivery recorded'} accent="teal" />
-                  <Stat icon={ChartNoAxesCombined} label={metric === 'aggregate' ? 'Best score ratio' : `Best ${m.label}`} value={best ? `${num(yvalue(best, metric, effectiveScene), m.unit === '×' ? 3 : 2)}${m.unit}` : '—'} hint={best ? `E${best.iteration} · Pair ${best.pair ?? '—'} · ${s.scoring?.version ?? 'dev'}` : 'No comparable measurement'} accent="violet" />
+                  <Stat icon={Cpu} label="Engine versions" value={s.versions.length} hint={`${tierCounts.nominated} 金 · ${tierCounts.confirmed} 绿 · ${tierCounts.provisional} 蓝 · ${tierCounts.unmeasured} 灰`} accent="teal" />
+                  <Stat icon={ChartNoAxesCombined} label={metric === 'aggregate' ? 'Confirmed / Observed best' : `Best ${m.label}`}
+                    value={confirmedBestPt ? `${num(confirmedYValue(confirmedBestPt, metric, effectiveScene), m.unit === '×' ? 3 : 2)}${m.unit}` : best ? `${num(yvalue(best, metric, effectiveScene), m.unit === '×' ? 3 : 2)}${m.unit}` : '—'}
+                    hint={confirmedBestPt
+                      ? `认证 E${confirmedBestPt.iteration}${best ? ` · 最高观测 ${num(yvalue(best, metric, effectiveScene), m.unit === '×' ? 3 : 2)}${m.unit} (E${best.iteration})` : ''}`
+                      : best ? `暂定观测 E${best.iteration} (尚无正式认证超基线)` : 'No comparable measurement'}
+                    accent="violet" />
                   <Stat icon={Clock3} label="Wall time" value={duration(s.resources.wall_ms)} hint={`Node time: ${duration(s.resources.node_ms)}`} accent="blue" />
                   <Stat icon={AudioLines} label="Model requests" value={num(s.resources.requests, 0)} hint={`${compact(s.resources.input_tokens)} in · ${compact(s.resources.output_tokens)} out`} accent="amber" />
                 </div>
@@ -552,17 +573,27 @@ function App() {
                 <Section kicker="ENGINE IDENTITY" title="Candidate lineage">
                   <div className="table-scroll">
                     <table className="table">
-                      <thead><tr><th>Version</th><th>Engine</th><th>Registered parent</th><th>Score / Pairs</th><th>Action</th></tr></thead>
+                      <thead><tr><th>Version</th><th>State</th><th>Engine</th><th>Registered parent</th><th>Score / Pairs</th><th>Action</th></tr></thead>
                       <tbody>
                         {s.versions.map(v => {
                           const pt = s.points.findLast(x => x.engine === v.id)
-                          const sum = s.build_summaries?.find(b => b.engine === v.id)
+                          const sum = s.build_summaries?.findLast(b => b.engine === v.id && b.certification_tier === 'nominated')
+                            ?? s.build_summaries?.findLast(b => b.engine === v.id && b.certification_tier === 'confirmed')
+                            ?? s.build_summaries?.findLast(b => b.engine === v.id)
+                          const vTier: CertificationTier = v.id === s.baseline ? 'confirmed' : (v.certification_tier ?? (sum?.certification_tier ?? (pt ? 'provisional' : 'unmeasured')))
                           return (
                             <tr key={v.id}>
                               <td><strong>E{v.iteration}</strong></td>
+                              <td>
+                                {v.id === s.baseline ? <Badge tone="muted">Baseline E0</Badge> : (
+                                  <Badge tone={v.is_regression ? 'bad' : tierTone[vTier]}>
+                                    {v.is_regression ? 'Regression (跌穿地板)' : tierLabel[vTier]}
+                                  </Badge>
+                                )}
+                              </td>
                               <td><Hash value={v.id} /></td>
                               <td><Hash value={v.parent} /></td>
-                              <td className="mono">{sum && has(sum.weighted_score) ? `${num(sum.weighted_score, 3)}× (${sum.pairs}/${sum.minimum_pairs})` : pt && has(pt.aggregate) ? `${num(pt.aggregate, 3)}×` : <Badge>Not measured</Badge>}</td>
+                              <td className="mono">{sum && has(sum.weighted_score) ? `${num(sum.weighted_score, 3)}× (${sum.pairs}/${sum.minimum_pairs})` : pt && has(pt.aggregate) ? `${num(pt.aggregate, 3)}×` : <Badge tone="tier-gray">未评测</Badge>}</td>
                               <td><button className="text-button" onClick={() => openCandidate(v.id)}>Diff & Trace <ArrowRight size={14} /></button></td>
                             </tr>
                           )

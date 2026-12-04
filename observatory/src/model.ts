@@ -28,6 +28,8 @@ export type ScoringPolicy = {
   sla_targets_tps: number[]
 }
 
+export type CertificationTier = 'unmeasured' | 'provisional' | 'confirmed' | 'nominated'
+
 export type BuildSummary = {
   engine: string
   iteration?: number | null
@@ -35,7 +37,12 @@ export type BuildSummary = {
   pairs: number
   minimum_pairs: number
   ci_available: boolean
+  interval_kind?: 'ci95' | 'range' | null
   status: string
+  certification_tier?: CertificationTier
+  cold_build_verified?: boolean
+  verified_replays?: number
+  controller_certified?: boolean
   weighted_score?: Num
   scene_ratios: Record<string, number>
   intervals: Record<string, [number, number]>
@@ -97,6 +104,14 @@ export type Point = {
   unfinished_count?: Num;
   provisional?: boolean; known_quality: boolean; quality?: string; origin?: 'operator_replay';
   source_run?: string; recorded_scoring?: string | null; recorded_confirmation_policy?: string | null;
+  certification_tier?: CertificationTier; is_regression?: boolean; replay_verified?: boolean;
+  confirmed_aggregate?: Num; confirmed_ratios?: Record<string, number>;
+}
+
+export type VersionRow = {
+  id: string; iteration: number; parent?: string;
+  certification_tier?: CertificationTier; is_regression?: boolean;
+  identical_to_parent?: boolean; changed_file_count_vs_parent?: number;
 }
 
 export type Snapshot = RunInfo & {
@@ -110,9 +125,9 @@ export type Snapshot = RunInfo & {
   run_breakdown?: RunBreakdownRow[];
   has_trace_content?: boolean;
   build_summaries?: BuildSummary[];
-  points: Point[]; events: EventRow[]; versions: { id: string; iteration: number; parent?: string }[];
+  points: Point[]; events: EventRow[]; versions: VersionRow[];
   active_harness?: string; loaded_harness?: string; baseline?: string;
-  delivery?: { engine: string; evidence?: string; point_id?: string; disposition: string };
+  delivery?: { engine: string; build?: string; evidence?: string; point_id?: string; disposition: string };
   resources: Record<string, Num | boolean | Record<string, number>>; limits: Record<string, number>; notices: string[];
 }
 
@@ -220,8 +235,38 @@ export const eventNames: Record<string, string> = {
   external_protocol_change_notice: 'Protocol change notice', protocol_transition: 'Protocol / policy switch',
   inherited_evidence_imported: 'Prior evidence inherited', seed_candidate_inherited: 'Seed inherited (no retest)',
   build_certified: 'Build certified (runtime reuse)', historical_best_recorded: 'Historical best milestone',
+  business_best_updated: 'Confirmed best updated', stage_proposal: 'Milestone nominated',
 }
 export const eventLabel = (e: EventRow) => eventNames[e.kind] ?? words(e.kind)
+
+export const tierTone: Record<CertificationTier, string> = {
+  unmeasured: 'tier-gray',
+  provisional: 'tier-blue',
+  confirmed: 'tier-green',
+  nominated: 'tier-gold',
+}
+
+export const tierLabel: Record<CertificationTier, string> = {
+  unmeasured: '未完成评测 (Unmeasured)',
+  provisional: '暂定成绩 (Provisional)',
+  confirmed: '正式认证 (Confirmed)',
+  nominated: '提名通过 (Nominated)',
+}
+
+export const tierShortLabel: Record<CertificationTier, string> = {
+  unmeasured: 'Unmeasured',
+  provisional: 'Provisional',
+  confirmed: 'Confirmed',
+  nominated: 'Nominated',
+}
+
+export function confirmedYValue(p: Point, metric: Metric, scene: string): Num {
+  const tier = p.certification_tier
+  if (tier !== 'confirmed' && tier !== 'nominated') return undefined
+  if (metric === 'aggregate') return has(p.confirmed_aggregate) ? p.confirmed_aggregate : p.aggregate
+  if (metric === 'ratio') return has(p.confirmed_ratios?.[scene]) ? p.confirmed_ratios![scene] : p.ratios[scene]
+  return yvalue(p, metric, scene)
+}
 
 export const isWorkBuddyV2 = (s?: Snapshot | null): boolean =>
   Boolean(s?.scoring?.version?.startsWith('workbuddy-agent-serving-v') && s.scoring.version !== 'workbuddy-agent-serving-v1') ||

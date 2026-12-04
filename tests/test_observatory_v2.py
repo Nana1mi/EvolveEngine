@@ -280,6 +280,126 @@ class ObservatoryV2Tests(unittest.TestCase):
                 srv.server_close()
                 th.join(timeout=2)
 
+    def test_wbv3_four_state_authority_cold_replay_and_ci_semantics(self):
+        e_unmeasured = '3' * 64
+        e_uncold = '4' * 64
+        e_confirmed = '5' * 64
+        e_nominated = '6' * 64
+        e_reg = '7' * 64
+        b_uncold, b_confirmed, b_nominated, b_reg = 'a' * 64, 'b' * 64, 'c' * 64, 'd' * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / 'run-v3'
+            reg = dict(WB2_REG, business_scoring=dict(
+                WB2_REG['business_scoring'],
+                version='workbuddy-agent-serving-v3.2',
+                minimum_pairs=2,
+            ))
+            _write(root / 'registration.json', reg)
+            db_path = root / 'run' / 'trajectory.sqlite3'
+            seq = 0
+
+            def settle(db, op, eng, proof, st, data, build=None, pair=None):
+                nonlocal seq
+                seq += 1
+                db.event(f'w/{seq}/r', {'operation': 'worker_reserved', 'engine': eng, 'worker_operation': op, 'reserved_ms': 500, **({'measurement_pair': pair} if pair else {})})
+                row = {'operation': op, 'status': st, 'engine': eng, 'node_ms': 100, 'evidence': proof, 'build': build, 'data': data}
+                obj = db.put('level3_worker_result', row)
+                db.event(f'w/{seq}/s', {'operation': 'worker_settled', 'evidence': proof, 'result_object': obj})
+
+            with Journal(db_path) as db:
+                db.event('e/0', {'operation': 'engine_registered', 'engine': E0, 'parent': None})
+                for idx, eid in enumerate((e_unmeasured, e_uncold, e_confirmed, e_nominated, e_reg), 1):
+                    db.event(f'e/{idx}', {'operation': 'engine_registered', 'engine': eid, 'parent': E0})
+
+                ref1, ref2 = f'{1:064x}', f'{2:064x}'
+                settle(db, 'develop_measure', E0, ref1, 'observed', {'measurement_pair': 1, 'scenes': _wb2_scenes(1.0)}, build=B0, pair=1)
+                settle(db, 'develop_measure', E0, ref2, 'observed', {'measurement_pair': 2, 'scenes': _wb2_scenes(1.0)}, build=B0, pair=2)
+                db.event('ref/0', {'operation': 'development_reference', 'engine': E0, 'evidence': ref1})
+
+                # 1) e_uncold: 2 pairs passing floors, incremental build (NOT cold/certified) -> provisional_needs_cold_confirmation (provisional!)
+                settle(db, 'develop_build', e_uncold, b_uncold, 'built', {'build_mode': 'incremental'})
+                for pr, ref in ((1, ref1), (2, ref2)):
+                    m_id = f'{10 + pr:064x}'
+                    settle(db, 'develop_measure', e_uncold, m_id, 'observed',
+                           {'measurement_pair': pr, 'scenes': _wb2_scenes(1.05), 'output_authentication': {'status': 'verified'}},
+                           build=b_uncold, pair=pr)
+                    db.event(f'cmp/uncold/{pr}', {
+                        'operation': 'development_comparison', 'engine': e_uncold, 'reference': ref, 'receipt': m_id,
+                        'weighted_score': 1.05, 'scene_ratios': {k: 1.05 for k in WB2_REG['business_scoring']['weight_percent']},
+                        'guardrail_ratios': {'w4_cold_e2e': 1.01, 'g64k_ttft': 1.01, 'g64k_decode': 1.01, 'chunk_p95': 1.01},
+                        'unfinished_count': 0,
+                    })
+
+                # 2) e_reg: high aggregate (1.20) on W1..W4_cold, but W5 breaks floor (0.80 < 0.99) -> regression!
+                settle(db, 'develop_build', e_reg, b_reg, 'built', {'build_mode': 'incremental'})
+                m_reg = f'{21:064x}'
+                settle(db, 'develop_measure', e_reg, m_reg, 'observed', {'measurement_pair': 1, 'scenes': _wb2_scenes(1.10)}, build=b_reg, pair=1)
+                reg_ratios = {k: 1.25 for k in WB2_REG['business_scoring']['weight_percent']}
+                reg_ratios['W5'] = 0.80
+                db.event('cmp/reg/1', {
+                    'operation': 'development_comparison', 'engine': e_reg, 'reference': ref1, 'receipt': m_reg,
+                    'weighted_score': 1.14, 'scene_ratios': reg_ratios,
+                    'guardrail_ratios': {'w4_cold_e2e': 1.01, 'g64k_ttft': 1.01, 'g64k_decode': 1.01, 'chunk_p95': 1.01},
+                    'unfinished_count': 0,
+                })
+
+                # 3) e_confirmed: certified runtime overlay + 2 pairs + verified replay -> eligible & confirmed!
+                settle(db, 'develop_build', e_confirmed, b_confirmed, 'built', {'build_mode': 'component_source_only'})
+                db.event('cert/conf', {'operation': 'build_certified', 'engine': e_confirmed, 'build': b_confirmed, 'certified': True})
+                for pr, ref in ((1, ref1), (2, ref2)):
+                    m_id = f'{30 + pr:064x}'
+                    settle(db, 'develop_measure', e_confirmed, m_id, 'observed',
+                           {'measurement_pair': pr, 'scenes': _wb2_scenes(1.10),
+                            **({'output_authentication': {'status': 'verified'}} if pr == 2 else {})},
+                           build=b_confirmed, pair=pr)
+                    db.event(f'cmp/conf/{pr}', {
+                        'operation': 'development_comparison', 'engine': e_confirmed, 'reference': ref, 'receipt': m_id,
+                        'weighted_score': 1.10, 'scene_ratios': {k: 1.10 for k in WB2_REG['business_scoring']['weight_percent']},
+                        'guardrail_ratios': {'w4_cold_e2e': 1.01, 'g64k_ttft': 1.01, 'g64k_decode': 1.01, 'chunk_p95': 1.01},
+                        'unfinished_count': 0,
+                    })
+
+                # 4) e_nominated: independent_cold + 2 pairs + verified replay + stage_proposal -> nominated!
+                settle(db, 'develop_build', e_nominated, b_nominated, 'built', {'build_mode': 'independent_cold'})
+                for pr, ref in ((1, ref1), (2, ref2)):
+                    m_id = f'{40 + pr:064x}'
+                    settle(db, 'develop_measure', e_nominated, m_id, 'observed',
+                           {'measurement_pair': pr, 'scenes': _wb2_scenes(1.19),
+                            **({'output_authentication': {'status': 'verified'}} if pr == 2 else {})},
+                           build=b_nominated, pair=pr)
+                    db.event(f'cmp/nom/{pr}', {
+                        'operation': 'development_comparison', 'engine': e_nominated, 'reference': ref, 'receipt': m_id,
+                        'weighted_score': 1.19, 'scene_ratios': {k: 1.19 for k in WB2_REG['business_scoring']['weight_percent']},
+                        'guardrail_ratios': {'w4_cold_e2e': 1.01, 'g64k_ttft': 1.01, 'g64k_decode': 1.01, 'chunk_p95': 1.01},
+                        'unfinished_count': 0,
+                    })
+                db.event('prop/1', {'operation': 'stage_proposal', 'chosen': {'engine': e_nominated, 'build': b_nominated, 'quality': Q1}, 'score': 1.19})
+
+            snap = projection.local_run(root, 'run-v3')
+            v_tiers = {v['id']: v['certification_tier'] for v in snap['versions']}
+            self.assertEqual(v_tiers[e_unmeasured], 'unmeasured')
+            self.assertEqual(v_tiers[e_uncold], 'provisional')
+            self.assertEqual(v_tiers[e_reg], 'provisional')
+            self.assertTrue(next(v for v in snap['versions'] if v['id'] == e_reg).get('is_regression'))
+            self.assertEqual(v_tiers[e_confirmed], 'confirmed')
+            self.assertEqual(v_tiers[e_nominated], 'nominated')
+
+            sums = {s['engine']: s for s in snap['build_summaries']}
+            self.assertEqual(sums[e_uncold]['status'], 'provisional_needs_cold_confirmation')
+            self.assertEqual(sums[e_confirmed]['status'], 'eligible')
+            self.assertFalse(sums[e_confirmed]['ci_available'])  # 2 pairs = range, NOT 95% CI!
+            self.assertEqual(sums[e_confirmed]['interval_kind'], 'range')
+            self.assertIn('W5', sums[e_confirmed]['intervals'])
+            self.assertEqual(sums[e_nominated]['certification_tier'], 'nominated')
+
+            # Chronological point tiers: Pair 1 of e_confirmed is provisional; Pair 2 steps up to confirmed!
+            conf_pts = [p for p in snap['points'] if p['engine'] == e_confirmed]
+            self.assertEqual([p['certification_tier'] for p in conf_pts], ['provisional', 'confirmed'])
+            nom_pts = [p for p in snap['points'] if p['engine'] == e_nominated]
+            self.assertEqual([p['certification_tier'] for p in nom_pts], ['provisional', 'nominated'])
+            reg_pt = next(p for p in snap['points'] if p['engine'] == e_reg)
+            self.assertTrue(reg_pt['is_regression'])
+
 
 if __name__ == '__main__':
     unittest.main()

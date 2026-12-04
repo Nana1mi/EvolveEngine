@@ -1,4 +1,9 @@
 FROM node@sha256:4660b1ca8b28d6d1906fd644abe34b2ed81d15434d26d845ef0aced307cf4b6f
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      ca-certificates curl wget git openssh-client python3 python3-pip python3-venv \
+      ripgrep poppler-utils jq less unzip xz-utils && \
+    rm -rf /var/lib/apt/lists/*
 WORKDIR /opt/pi
 COPY package.json package-lock.json ./
 RUN npm ci --ignore-scripts --no-fund --no-audit && node node_modules/@earendil-works/pi-coding-agent/dist/cli.js --version

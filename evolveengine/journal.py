@@ -5,6 +5,7 @@ from dataclasses import asdict
 import json
 from pathlib import Path
 import sqlite3
+from threading import RLock
 import time
 
 from .schema import Cost, Result, canonical, digest
@@ -27,6 +28,7 @@ class Journal:
         self.db = None
         # Opt in only for a controller that serializes all connection access.
         self.external_serialization = external_serialization
+        self._db_lock = RLock()
 
     def __enter__(self):
         # Separate writer lease so the journal can commit during external calls.
@@ -70,24 +72,27 @@ class Journal:
 
     @contextmanager
     def transaction(self):
-        self.db.execute("BEGIN IMMEDIATE")
-        try:
-            yield
-        except BaseException:
-            self.db.rollback()
-            raise
-        else:
-            self.db.commit()
+        with self._db_lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+            except BaseException:
+                self.db.rollback()
+                raise
+            else:
+                self.db.commit()
 
     def put(self, kind, content):
         address = digest({"kind": kind, "content": content})
-        self.db.execute("INSERT OR IGNORE INTO objects VALUES (?, ?, ?)",
-                        (address, kind, canonical(content)))
+        with self._db_lock:
+            self.db.execute("INSERT OR IGNORE INTO objects VALUES (?, ?, ?)",
+                            (address, kind, canonical(content)))
         return address
 
     def get(self, kind, address):
-        row = self.db.execute("SELECT content FROM objects WHERE id=? AND kind=?",
-                              (address, kind)).fetchone()
+        with self._db_lock:
+            row = self.db.execute("SELECT content FROM objects WHERE id=? AND kind=?",
+                                  (address, kind)).fetchone()
         if row is None:
             raise ValueError(f"Unknown {kind} digest: {address}")
         content = json.loads(row["content"])
@@ -96,27 +101,32 @@ class Journal:
         return content
 
     def get_event(self, key):
-        row = self.db.execute("SELECT content FROM events WHERE id=?", (key,)).fetchone()
+        with self._db_lock:
+            row = self.db.execute("SELECT content FROM events WHERE id=?", (key,)).fetchone()
         return json.loads(row["content"]) if row else None
 
     def event(self, key, value):
-        self.db.execute("INSERT OR IGNORE INTO events (id,content) VALUES (?,?)",
-                        (key, canonical(value)))
-        if canonical(self.get_event(key)) != canonical(value):
-            raise ValueError(f"Cannot rewrite an event: {key}")
+        with self._db_lock:
+            self.db.execute("INSERT OR IGNORE INTO events (id,content) VALUES (?,?)",
+                            (key, canonical(value)))
+            if canonical(self.get_event(key)) != canonical(value):
+                raise ValueError(f"Cannot rewrite an event: {key}")
 
     def events(self, prefix):
-        return [
-            {"id": row["id"], **json.loads(row["content"])}
-            for row in self.db.execute(
+        with self._db_lock:
+            rows = self.db.execute(
                 "SELECT id,content FROM events WHERE substr(id,1,?)=? ORDER BY ordinal",
                 (len(prefix), prefix),
-            )
+            ).fetchall()
+        return [
+            {"id": row["id"], **json.loads(row["content"])}
+            for row in rows
         ]
 
     def objects(self, kind):
-        return {row["id"]: self.get(kind, row["id"])
-                for row in self.db.execute("SELECT id FROM objects WHERE kind=? ORDER BY id", (kind,))}
+        with self._db_lock:
+            rows = self.db.execute("SELECT id FROM objects WHERE kind=? ORDER BY id", (kind,)).fetchall()
+        return {row["id"]: self.get(kind, row["id"]) for row in rows}
 
     def budget_rows(self, prefix=""):
         for row in self.db.execute(

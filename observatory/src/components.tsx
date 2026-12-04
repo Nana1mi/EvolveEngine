@@ -9,10 +9,12 @@ import {
 } from './model'
 
 export const statusStyle = (s: string) =>
-  ['valid', 'built', 'delivered', 'observed', 'complete', 'pass', 'eligible', 'active'].includes(s) ? 'good'
-    : ['violation', 'build_failed', 'runtime_failure', 'fail', 'upstream_transport', 'worker_transport', 'length', 'rejected', 'generation_truncated', 'launcher_failed', 'failed_or_interrupted', 'regression', 'error'].includes(s) ? 'bad'
-      : ['incomplete', 'paused', 'insufficient_evidence', 'uncertain', 'pending_review', 'reserved', 'started', 'no_terminal_receipt', 'usage_uncertain', 'inconclusive', 'needs_repeats'].includes(s) ? 'warn'
-        : 'muted'
+  s === 'nominated' ? 'tier-gold'
+    : ['valid', 'built', 'delivered', 'observed', 'complete', 'pass', 'eligible', 'active', 'confirmed'].includes(s) ? 'good'
+      : ['provisional_needs_confirmation', 'provisional_needs_cold_confirmation', 'needs_authenticity_replay'].includes(s) ? 'tier-blue'
+        : ['violation', 'build_failed', 'runtime_failure', 'fail', 'upstream_transport', 'worker_transport', 'length', 'rejected', 'generation_truncated', 'launcher_failed', 'failed_or_interrupted', 'regression', 'error'].includes(s) ? 'bad'
+          : ['incomplete', 'paused', 'insufficient_evidence', 'uncertain', 'pending_review', 'reserved', 'started', 'no_terminal_receipt', 'usage_uncertain', 'inconclusive', 'needs_repeats'].includes(s) ? 'warn'
+            : 'muted'
 
 export function Badge({ children, tone = 'muted' }: { children: ReactNode; tone?: string }) {
   return <span className={`badge ${tone}`}><i />{children}</span>
@@ -80,7 +82,7 @@ export function GuardrailStrip({ point, summary, scoring }: { point?: Point; sum
       <span className="strip-label">硬护栏 (Guardrails)</span>
       {Object.entries(gRatios).map(([k, v]) => {
         const floor = floors[k]
-        const ci = summary?.ci_available ? summary.guardrail_intervals?.[k] : undefined
+        const ci = summary?.interval_kind ? summary.guardrail_intervals?.[k] : undefined
         const failed = summary?.below_floor.includes(k) || (floor !== undefined && v < floor)
         const tone = failed ? 'bad' : 'good'
         return (

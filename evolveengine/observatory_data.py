@@ -11,8 +11,8 @@ from statistics import mean, stdev
 
 from .schema import canonical, digest as object_digest
 from .v3_level3_scoring import (
-    CHUNK_P95_RELAXED_FLOOR, CONFIRM_PAIRS_V3, GUARDRAIL_KEYS, GUARDRAIL_KEYS_V3, MIN_PAIRS,
-    P95_ITL_RELAXED_FLOOR, PRECISION_TARGET, T95_DF5, WORKBUDDY_MULTI_VERSIONS,
+    CHUNK_P95_CEILING_MS, CHUNK_P95_RELAXED_FLOOR, CONFIRM_PAIRS_V3, GUARDRAIL_KEYS, GUARDRAIL_KEYS_V3,
+    MIN_PAIRS, P95_ITL_RELAXED_FLOOR, PRECISION_TARGET, T95_DF5, WORKBUDDY_MULTI_VERSIONS,
     WORKBUDDY_V2_PRIMARY_SCENES, WORKBUDDY_V2_VERSION, WORKBUDDY_V3_VERSION, WORKBUDDY_V3_VERSIONS,
     guardrails_for, weighted_score, weights_for,
 )
@@ -49,7 +49,7 @@ STATUSES = frozenset('''built valid observed violation insufficient_evidence bui
     exhausted consecutive_failures lease_overrun wall_clock resource_exhausted
     repeated_failure_paused infrastructure_repair worker_fault operator_pause operator_pause_after_segment unplanned_outage
     context_generation_window network_failure guest_failure worker_failure worker_uncertain
-    eligible regression inconclusive needs_repeats needs_balanced_order reference
+    eligible regression inconclusive needs_repeats needs_balanced_order reference nominated
     provisional_needs_confirmation provisional_needs_cold_confirmation needs_authenticity_replay'''.split())
 FAILURES = STATUSES & frozenset('''violation insufficient_evidence build_failed cleanup_uncertain
     timeout timed_out uncertain output_replay_mismatch timed_output_mismatch workload_drift
@@ -284,6 +284,10 @@ def archive_runs(path):
             cause = status(row.get('stop_cause'))
             out['events'].append(event('run/settlement', 'run_settlement', status=out['status'], cause=cause,
                                        failure=cause in FAILURES))
+        _annotate_certification_tiers(
+            out,
+            nominated_engines={delivered} if delivered else set(),
+        )
         out['notices'] = ['Archive summary only: trace content not recorded (per-point clocks, failed candidates, tool trace and load evidence are unavailable).']
         result[run_id] = out
     return result
@@ -356,24 +360,26 @@ def clock(start, end, node):
         ledger_rmb=num(ledger.get('total_charged_rmb')), node_ms=node).items() if v is not None}
 
 
-def compute_build_summaries(points, scoring_cfg):
-    """Aggregate repeated matched pairs per (engine, build). Only emit CIs at >= MIN_PAIRS."""
+def compute_build_summaries(points, scoring_cfg, *, build_meta=None,
+                            confirmed_builds=None, nominated_engines=None, nominated_builds=None):
+    """Aggregate repeated matched pairs per (engine, build) using Controller certification rules."""
     if not points:
         return []
     policy = mapping(scoring_cfg)
     version = policy.get('version')
     wb_v2 = version in WORKBUDDY_MULTI_VERSIONS
+    wb_v3 = version in WORKBUDDY_V3_VERSIONS
     g_keys = guardrails_for(version) if wb_v2 else ALL_GUARDRAIL_KEYS
     weights = policy.get('weight_percent') or (weights_for(version) if version else None)
     floors = mapping(policy.get('scene_floors'))
     g_floors = mapping(policy.get('guardrail_floors'))
     prec_targets = mapping(policy.get('scene_precision_targets'))
-    min_pairs = int(policy.get('minimum_pairs') or MIN_PAIRS)
+    min_pairs = int(policy.get('minimum_pairs') or (CONFIRM_PAIRS_V3 if wb_v3 else MIN_PAIRS))
     primary_scenes = WORKBUDDY_V2_PRIMARY_SCENES if wb_v2 else ('W3', 'W4') if version == 'workbuddy-agent-serving-v1' else ('W1', 'W2')
 
     grouped = {}
     for pt in points:
-        if pt.get('origin') == 'operator_replay':
+        if pt.get('origin') == 'operator_replay' or not pt.get('engine'):
             continue
         key = (pt['engine'], pt.get('build') or '')
         grouped.setdefault(key, []).append(pt)
@@ -435,6 +441,8 @@ def compute_build_summaries(points, scoring_cfg):
         if wb_v2 or any(pt.get('guardrail_ratios') for pt in valid_pts):
             if unfinished_any:
                 below_floor.append('unfinished_count')
+            if wb_v3 and any((pt.get('candidate_chunk_p95_ms') or 0) > CHUNK_P95_CEILING_MS for pt in valid_pts):
+                below_floor.append('chunk_p95_ceiling_exceeded')
             if w4_unobs_any:
                 below_floor.append('w4_cold_e2e_unobservable')
             for gk in g_keys:
@@ -479,34 +487,225 @@ def compute_build_summaries(points, scoring_cfg):
         elif scene_ratios:
             agg = exp(sum(log(v) for v in scene_ratios.values()) / len(scene_ratios))
 
-        if below_floor and version in WORKBUDDY_V3_VERSIONS:
-            st = 'regression'
-        elif count < min_pairs:
-            st = 'provisional_needs_confirmation' if version in WORKBUDDY_V3_VERSIONS else 'needs_repeats'
-        elif below_floor:
-            st = 'regression'
-        elif uncertain:
-            st = 'inconclusive'
-        else:
-            st = 'eligible'
+        bm = ((build_meta or {}).get(bld) or {}) if bld else {}
+        has_bmeta = bool(build_meta and bld and bld in build_meta)
+        auth_confirmed = bool(confirmed_builds and ((eng, bld) in confirmed_builds or (eng, None) in confirmed_builds))
+        auth_nominated = bool(
+            (nominated_builds and ((eng, bld) in nominated_builds or (eng, None) in nominated_builds))
+            or (nominated_engines and eng in nominated_engines and (auth_confirmed or not nominated_builds))
+        )
+        cold_verified = bool(
+            bm.get('build_mode') == 'independent_cold'
+            or bm.get('build_certified') is True
+            or auth_confirmed
+        )
+        verified_replays = sum(1 for pt in valid_pts if pt.get('replay_verified') is True)
+        any_replay_recorded = any('replay_verified' in pt for pt in valid_pts)
 
-        summaries.append({
+        if wb_v3:
+            if below_floor:
+                st = 'regression'
+            elif count < CONFIRM_PAIRS_V3:
+                st = 'provisional_needs_confirmation'
+            elif has_bmeta and not cold_verified:
+                st = 'provisional_needs_cold_confirmation'
+            elif (any_replay_recorded or has_bmeta) and verified_replays < 1 and not auth_confirmed:
+                st = 'needs_authenticity_replay'
+            elif uncertain:
+                st = 'inconclusive'
+            else:
+                st = 'eligible'
+        else:
+            if count < min_pairs:
+                st = 'needs_repeats'
+            elif below_floor:
+                st = 'regression'
+            elif uncertain:
+                st = 'inconclusive'
+            else:
+                st = 'eligible'
+
+        ci_available = count >= MIN_PAIRS
+        interval_kind = 'ci95' if count >= MIN_PAIRS else ('range' if (wb_v3 and count >= CONFIRM_PAIRS_V3) else None)
+        if st == 'eligible' and auth_nominated:
+            cert_tier = 'nominated'
+        elif st == 'eligible' or (auth_confirmed and st != 'regression'):
+            cert_tier = 'confirmed'
+        else:
+            cert_tier = 'provisional'
+
+        row_sum = {
             'engine': eng,
             'iteration': valid_pts[0].get('iteration'),
             'build': bld or None,
             'pairs': count,
             'minimum_pairs': min_pairs,
-            'ci_available': count >= min_pairs,
+            'ci_available': ci_available,
+            'interval_kind': interval_kind,
             'status': st,
+            'certification_tier': cert_tier,
             'weighted_score': agg,
             'scene_ratios': scene_ratios,
-            'intervals': intervals if count >= min_pairs else {},
+            'intervals': intervals if interval_kind else {},
             'guardrail_ratios': g_ratios or None,
-            'guardrail_intervals': g_intervals if (count >= min_pairs and g_intervals) else {},
+            'guardrail_intervals': g_intervals if (interval_kind and g_intervals) else {},
             'below_floor': below_floor,
             'uncertain_scenes': uncertain,
-        })
+        }
+        if wb_v3:
+            row_sum['cold_build_verified'] = cold_verified
+            row_sum['verified_replays'] = verified_replays
+        if auth_confirmed:
+            row_sum['controller_certified'] = True
+        summaries.append(row_sum)
     return summaries
+
+
+def _annotate_certification_tiers(out, *, confirmed_builds=None, nominated_engines=None, nominated_builds=None):
+    """Attach authoritative 4-state certification_tier onto versions and chronological points."""
+    summaries = out.get('build_summaries') or []
+    sum_by_key = {(s.get('engine'), s.get('build') or ''): s for s in summaries if isinstance(s, dict)}
+    sums_by_eng = {}
+    for s in summaries:
+        if isinstance(s, dict) and s.get('engine'):
+            sums_by_eng.setdefault(s['engine'], []).append(s)
+
+    nom_engines = set(nominated_engines or ())
+    deliv = mapping(out.get('delivery'))
+    if pin(deliv.get('engine')):
+        nom_engines.add(pin(deliv.get('engine')))
+
+    seen_pairs_by_key = {}
+    obs_count_by_key = {}
+    for pt in (out.get('points') or []):
+        if pt.get('origin') == 'operator_replay':
+            pt['certification_tier'] = 'provisional'
+            pt['is_regression'] = False
+            continue
+        key = (pt.get('engine'), pt.get('build') or '')
+        s = sum_by_key.get(key)
+        pr = pt.get('pair')
+        if pr is not None:
+            pset = seen_pairs_by_key.setdefault(key, set())
+            pset.add(pr)
+            seen_cnt = len(pset)
+        else:
+            obs_count_by_key[key] = obs_count_by_key.get(key, 0) + 1
+            seen_cnt = obs_count_by_key[key]
+        is_reg = bool(s and s.get('status') == 'regression')
+        pt['is_regression'] = is_reg
+        s_tier = s.get('certification_tier') if s else None
+        if s and s_tier in ('confirmed', 'nominated') and not is_reg:
+            threshold = min(int(s.get('minimum_pairs') or 1), int(s.get('pairs') or 1))
+            if seen_cnt >= max(1, threshold):
+                pt['certification_tier'] = s_tier
+                if s.get('weighted_score') is not None:
+                    pt['confirmed_aggregate'] = s['weighted_score']
+                if s.get('scene_ratios'):
+                    pt['confirmed_ratios'] = dict(s['scene_ratios'])
+            else:
+                pt['certification_tier'] = 'provisional'
+        elif out.get('mode') == 'archive' and pt.get('engine') in nom_engines and not is_reg:
+            pt['certification_tier'] = 'nominated'
+            if pt.get('aggregate') is not None:
+                pt['confirmed_aggregate'] = pt['aggregate']
+            if pt.get('ratios'):
+                pt['confirmed_ratios'] = dict(pt['ratios'])
+        else:
+            pt['certification_tier'] = 'provisional'
+
+    pts_by_eng = {}
+    for pt in (out.get('points') or []):
+        if pt.get('engine'):
+            pts_by_eng.setdefault(pt['engine'], []).append(pt)
+
+    baseline = out.get('baseline')
+    for v in (out.get('versions') or []):
+        eid = v.get('id')
+        if not eid:
+            continue
+        if eid == baseline:
+            v['certification_tier'] = 'confirmed'
+            continue
+        esums = sums_by_eng.get(eid) or []
+        epts = pts_by_eng.get(eid) or []
+        if any(s.get('certification_tier') == 'nominated' for s in esums) or (out.get('mode') == 'archive' and eid in nom_engines and epts):
+            v['certification_tier'] = 'nominated'
+        elif any(s.get('certification_tier') == 'confirmed' for s in esums):
+            v['certification_tier'] = 'confirmed'
+        elif epts:
+            v['certification_tier'] = 'provisional'
+            if esums and all(s.get('status') == 'regression' for s in esums):
+                v['is_regression'] = True
+        else:
+            v['certification_tier'] = 'unmeasured'
+
+
+def _extract_snapshot_authority(snap):
+    """Extract authoritative build metadata and Controller verdicts from an existing snapshot dict."""
+    bmeta = {}
+    confirmed_builds = set()
+    nominated_engines = set()
+    nominated_builds = set()
+    for bs in (snap.get('build_summaries') or []):
+        if not isinstance(bs, dict):
+            continue
+        eng = pin(bs.get('engine'))
+        bld = pin(bs.get('build'))
+        if bld:
+            bm = {}
+            for mk in ('build_mode', 'artifact_reuse', 'restored_from_build', 'build_certified'):
+                if bs.get(mk) is not None:
+                    bm[mk] = bs[mk]
+            if bm:
+                bmeta[bld] = bm
+        if eng and bs.get('controller_certified'):
+            confirmed_builds.add((eng, bld or ''))
+        if eng and bs.get('certification_tier') == 'nominated':
+            nominated_engines.add(eng)
+            nominated_builds.add((eng, bld or ''))
+    deliv = mapping(snap.get('delivery'))
+    d_eng, d_bld = pin(deliv.get('engine')), pin(deliv.get('build'))
+    if d_eng:
+        nominated_engines.add(d_eng)
+        confirmed_builds.add((d_eng, d_bld or ''))
+        nominated_builds.add((d_eng, d_bld or ''))
+    for ev in (snap.get('events') or []):
+        if not isinstance(ev, dict):
+            continue
+        kind = ev.get('kind')
+        eng, bld = pin(ev.get('engine')), pin(ev.get('build'))
+        if kind == 'build_certified' and bld:
+            bmeta.setdefault(bld, {})['build_certified'] = True
+        elif kind in ('historical_best_recorded', 'business_best_updated') and eng:
+            confirmed_builds.add((eng, bld or ''))
+        elif kind in ('stage_proposal', 'delivery') and eng:
+            nominated_engines.add(eng)
+            confirmed_builds.add((eng, bld or ''))
+            nominated_builds.add((eng, bld or ''))
+    return bmeta, confirmed_builds, nominated_engines, nominated_builds
+
+
+def upgrade_snapshot(doc):
+    """Recompute authoritative summaries and 4-state certification tiers on a loaded snapshot without mutating files."""
+    if not isinstance(doc, dict) or doc.get('status') == 'scope_not_supported':
+        return doc
+    out = dict(doc)
+    out['points'] = [dict(p) for p in (doc.get('points') or []) if isinstance(p, dict)]
+    out['versions'] = [dict(v) for v in (doc.get('versions') or []) if isinstance(v, dict)]
+    bmeta, confirmed_builds, nominated_engines, nominated_builds = _extract_snapshot_authority(out)
+    if out.get('points'):
+        out['build_summaries'] = compute_build_summaries(
+            out['points'], out.get('scoring'),
+            build_meta=bmeta, confirmed_builds=confirmed_builds,
+            nominated_engines=nominated_engines, nominated_builds=nominated_builds,
+        )
+        _attach_parent_deltas(out, bmeta)
+    _annotate_certification_tiers(
+        out, confirmed_builds=confirmed_builds,
+        nominated_engines=nominated_engines, nominated_builds=nominated_builds,
+    )
+    return out
 
 
 def _attach_parent_deltas(out, build_meta=None):
@@ -541,7 +740,7 @@ def _attach_parent_deltas(out, build_meta=None):
     for s in summaries:
         bld = s.get('build')
         if bld and bld in bmeta:
-            for mk in ('build_mode', 'artifact_reuse', 'restored_from_build'):
+            for mk in ('build_mode', 'artifact_reuse', 'restored_from_build', 'build_certified'):
                 if bmeta[bld].get(mk) is not None:
                     s[mk] = bmeta[bld][mk]
         eng = s.get('engine')
@@ -707,6 +906,7 @@ def local_run(root, run_id):
     if clipped:
         out['notices'].append(f'Projection capped at the first {MAX_EVENTS:,} journal rows.')
     seen, measured, comparison, pending, build_meta = {}, {}, {}, None, {}
+    confirmed_builds, nominated_engines, nominated_builds = set(), set(), set()
     session, node, node_known, order, reserved = None, 0, True, 0, 0
     unknown = 0
     for ordinal, key, row in rows:
@@ -763,17 +963,16 @@ def local_run(root, run_id):
                           pair=num(data.get('measurement_pair')), wall_ms=info.get('wall_ms'),
                           failure=state in FAILURES, cases=q or None, quality_detail=q_detail)
                 if typ == 'develop_measure' and state == 'observed':
-                    measured[receipt] = (e, metrics(data.get('scenes')), guardrails_proj(data.get('guardrails')), info)
+                    rep_ok = mapping(data.get('output_authentication')).get('status') == 'verified'
+                    measured[receipt] = (e, metrics(data.get('scenes')), guardrails_proj(data.get('guardrails')), info, rep_ok)
                 elif typ == 'develop_build' and state == 'built':
-                    bm = {}
+                    bm = build_meta.setdefault(receipt, {})
                     if isinstance(data.get('build_mode'), str):
                         bm['build_mode'] = data['build_mode']
                     if isinstance(data.get('artifact_reuse'), str):
                         bm['artifact_reuse'] = data['artifact_reuse']
                     if pin(data.get('restored_from_build')):
                         bm['restored_from_build'] = pin(data.get('restored_from_build'))
-                    if bm:
-                        build_meta[receipt] = bm
             else:
                 unknown += 1
                 node_known = False
@@ -796,7 +995,7 @@ def local_run(root, run_id):
                 data = mapping(result.get('data'))
                 ref_ev = event(identity, 'reference', 'verified', engine=eng, evidence=receipt,
                                pair=num(data.get('measurement_pair')), status='reference')
-                measured[receipt] = (ref_ev, metrics(data.get('scenes')), guardrails_proj(data.get('guardrails')), {})
+                measured[receipt] = (ref_ev, metrics(data.get('scenes')), guardrails_proj(data.get('guardrails')), {}, False)
         elif op == 'development_reference':
             ref = pin(row.get('evidence'))
             if ref in measured and measured[ref][0]['engine'] == engine:
@@ -805,8 +1004,8 @@ def local_run(root, run_id):
         elif op == 'development_comparison':
             ref, receipt = pin(row.get('reference')), pin(row.get('receipt'))
             if receipt and ref and receipt not in comparison and receipt in measured and ref in measured:
-                completed, scenes, cand_guardrails, info = measured[receipt]
-                base, baseline_scenes, base_guardrails, _ = measured[ref]
+                completed, scenes, cand_guardrails, info, replay_ok = measured[receipt]
+                base, baseline_scenes, base_guardrails, _, _ = measured[ref]
                 if engine and completed['engine'] == engine and out['baseline'] == base['engine']:
                     aggregate = num(row.get('weighted_score'))
                     method = 'weighted_score' if aggregate is not None else 'equal_scene_geomean'
@@ -818,7 +1017,8 @@ def local_run(root, run_id):
                                  index=len(out['points'])+1, session=session, build=completed.get('build'),
                                  pair=completed.get('pair'), aggregate=aggregate, aggregate_kind=method,
                                  ratios=ratios(row.get('scene_ratios')), scenes=scenes, reference_scenes=baseline_scenes,
-                                 resources=info, provisional=row.get('gain_status')=='provisional_pending_weight_review', known_quality=True)
+                                 resources=info, provisional=row.get('gain_status')=='provisional_pending_weight_review',
+                                 known_quality=True, replay_verified=bool(replay_ok))
                     if g_ratios:
                         point['guardrail_ratios'] = g_ratios
                     if cand_guardrails:
@@ -827,6 +1027,8 @@ def local_run(root, run_id):
                         point['reference_guardrails'] = base_guardrails
                     if unfinished is not None:
                         point['unfinished_count'] = int(unfinished)
+                    if (cp95 := num(row.get('candidate_chunk_p95_ms'))) is not None:
+                        point['candidate_chunk_p95_ms'] = cp95
                     if row.get('w4_cold_e2e_unobservable'):
                         point['w4_cold_e2e_unobservable'] = True
                     if isinstance(row.get('vs_parent'), dict):
@@ -867,11 +1069,37 @@ def local_run(root, run_id):
             e = event(identity, 'seed_candidate_inherited', 'host', engine=pin(row.get('seed')),
                       build=pin(row.get('build')), status='imported')
         elif op == 'build_certified':
+            b_pin = pin(row.get('build'))
+            if b_pin and row.get('certified') is not False:
+                build_meta.setdefault(b_pin, {})['build_certified'] = True
             e = event(identity, 'build_certified', 'verified', engine=engine,
-                      build=pin(row.get('build')), status='confirmed')
+                      build=b_pin, status='confirmed')
         elif op == 'historical_best_recorded':
+            b_pin = pin(row.get('build'))
+            if engine:
+                confirmed_builds.add((engine, b_pin or ''))
             e = event(identity, 'historical_best_recorded', 'verified', engine=engine,
-                      build=pin(row.get('build')), status='admitted')
+                      build=b_pin, status='admitted')
+        elif op == 'business_best_updated':
+            best = mapping(row.get('best'))
+            b_eng, b_bld = pin(best.get('engine')), pin(best.get('build'))
+            if b_eng and best.get('status') in (None, 'eligible'):
+                confirmed_builds.add((b_eng, b_bld or ''))
+                e = event(identity, 'business_best_updated', 'verified', engine=b_eng,
+                          build=b_bld, status='confirmed')
+        elif op == 'stage_proposal' or (isinstance(key, str) and re.fullmatch(r'level3/segment/\d{1,6}/proposal', key)):
+            chosen_prop = mapping(row.get('chosen'))
+            p_eng = pin(chosen_prop.get('engine')) or pin(row.get('engine'))
+            p_bld = pin(chosen_prop.get('build')) or pin(row.get('build'))
+            p_qual = pin(chosen_prop.get('quality')) or pin(row.get('quality'))
+            if p_eng:
+                nominated_engines.add(p_eng)
+                confirmed_builds.add((p_eng, p_bld or ''))
+                nominated_builds.add((p_eng, p_bld or ''))
+                out['delivery'] = dict(engine=p_eng, build=p_bld, evidence=p_qual,
+                                       disposition='nominated', point_id=None)
+                e = event(identity, 'stage_proposal', 'verified', engine=p_eng, build=p_bld,
+                          evidence=pin(row.get('checkpoint')) or p_qual, status='nominated')
         elif op in ('research_search', 'research_fetch', 'research_read', 'research_reuse'):
             e = event(identity, 'research', operation=op, evidence=pin(row.get('response_sha256') or row.get('receipt')),
                       request=pin(row.get('request_sha256')), bytes=num(row.get('response_bytes')), cost_rmb=num(row.get('charge_rmb')))
@@ -909,9 +1137,13 @@ def local_run(root, run_id):
                 out['active_harness'] = h
             if final_engine:
                 quality = pin(chosen.get('quality'))
+                final_build = pin(chosen.get('build'))
+                nominated_engines.add(final_engine)
+                confirmed_builds.add((final_engine, final_build or ''))
+                nominated_builds.add((final_engine, final_build or ''))
                 # Delivery names an engine, build and quality evidence, not a timing reading.
-                out['delivery'] = dict(engine=final_engine, evidence=quality, disposition=state, point_id=None)
-                e = event(identity, 'delivery', 'agent', engine=final_engine, build=pin(chosen.get('build')),
+                out['delivery'] = dict(engine=final_engine, build=final_build, evidence=quality, disposition=state, point_id=None)
+                e = event(identity, 'delivery', 'agent', engine=final_engine, build=final_build,
                           evidence=quality, harness=h, status=state)
         if e:
             e.update(sequence=ordinal)
@@ -931,8 +1163,16 @@ def local_run(root, run_id):
     _collect_live_pi_tools(out, root)
     collect_operator_measurements(out, root, seen)
     annotate_elapsed(out, root)
-    out['build_summaries'] = compute_build_summaries(out['points'], out['scoring'])
+    out['build_summaries'] = compute_build_summaries(
+        out['points'], out['scoring'],
+        build_meta=build_meta, confirmed_builds=confirmed_builds,
+        nominated_engines=nominated_engines, nominated_builds=nominated_builds,
+    )
     _attach_parent_deltas(out, build_meta)
+    _annotate_certification_tiers(
+        out, confirmed_builds=confirmed_builds,
+        nominated_engines=nominated_engines, nominated_builds=nominated_builds,
+    )
     if not out['has_trace_content'] and (rows or model_rows):
         out['notices'].append('Trace content not recorded for this run (metadata only).')
     if not model_rows:
@@ -1213,6 +1453,8 @@ def stitch_runs(snapshots, *, lineage_id='all-lineage', label='ALL RUNS (CONTINU
     prev_snap = None
     event_seq = 0
     build_meta = {}
+    confirmed_builds, nominated_engines, nominated_builds = set(), set(), set()
+    latest_delivery = None
 
     for run_idx, snap in enumerate(valid):
         rid = snap['id']
@@ -1281,16 +1523,14 @@ def stitch_runs(snapshots, *, lineage_id='all-lineage', label='ALL RUNS (CONTINU
                 for mk in ('identical_to_parent', 'changed_file_count_vs_parent'):
                     if mk in v:
                         out['versions'][idx_v][mk] = v[mk]
-        for bs in (snap.get('build_summaries') or []):
-            bld = pin(bs.get('build')) if isinstance(bs, dict) else None
-            if not bld:
-                continue
-            bm = {}
-            for mk in ('build_mode', 'artifact_reuse', 'restored_from_build'):
-                if bs.get(mk) is not None:
-                    bm[mk] = bs[mk]
-            if bm:
-                build_meta[bld] = bm
+        snap_bm, snap_conf, snap_nom_eng, snap_nom_bld = _extract_snapshot_authority(snap)
+        for bld_k, bm_v in snap_bm.items():
+            build_meta.setdefault(bld_k, {}).update(bm_v)
+        confirmed_builds.update(snap_conf)
+        nominated_engines.update(snap_nom_eng)
+        nominated_builds.update(snap_nom_bld)
+        if snap.get('delivery'):
+            latest_delivery = snap['delivery']
 
         new_points = 0
         for pt in (snap.get('points') or []):
@@ -1372,7 +1612,7 @@ def stitch_runs(snapshots, *, lineage_id='all-lineage', label='ALL RUNS (CONTINU
     out['confirmation_policy'] = latest.get('confirmation_policy')
     out['active_harness'] = latest.get('active_harness')
     out['loaded_harness'] = latest.get('loaded_harness')
-    out['delivery'] = latest.get('delivery')
+    out['delivery'] = latest.get('delivery') or latest_delivery
     out['has_trace_content'] = any(s.get('has_trace_content') for s in valid)
     out['limits'] = dict(mapping(latest.get('limits')))
     for k in sum_keys:
@@ -1383,8 +1623,16 @@ def stitch_runs(snapshots, *, lineage_id='all-lineage', label='ALL RUNS (CONTINU
         out['resources']['wall_ms'] = int(round(offsets['wall_ms']))
     if offsets['node_ms'] > 0:
         out['resources']['node_ms'] = int(round(offsets['node_ms']))
-    out['build_summaries'] = compute_build_summaries(out['points'], out['scoring'])
+    out['build_summaries'] = compute_build_summaries(
+        out['points'], out['scoring'],
+        build_meta=build_meta, confirmed_builds=confirmed_builds,
+        nominated_engines=nominated_engines, nominated_builds=nominated_builds,
+    )
     _attach_parent_deltas(out, build_meta)
+    _annotate_certification_tiers(
+        out, confirmed_builds=confirmed_builds,
+        nominated_engines=nominated_engines, nominated_builds=nominated_builds,
+    )
     out['notices'].append(
         f'Continuous lineage stitched across {len(valid)} runs ({", ".join(s["id"] for s in valid)}); '
         'duplicate inherited receipts and resources are excluded.'

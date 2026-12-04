@@ -330,6 +330,7 @@ class Run:
         self.inherited_receipts = {}
         self.inherited_weight_rejections = set()
         self.inherited_evidence_summary = None
+        self.supplemental_sampling_diagnostics = []
         self.jobs, self.events = [], []
         self._record_lock = RLock()
         self.worker_invalid, self.pending = False, None
@@ -407,9 +408,11 @@ class Run:
 
         self.inherited_weight_rejections.update(bundle.weight_rejections)
         for key, report in bundle.sample_screens.items():
-            existing = self.sample_screens.get(key)
-            if existing is None or (existing.get('decision') != 'different' and report.get('decision') == 'different'):
-                self.sample_screens[key] = dict(report)
+            inherit._merge_sample_screen(self.sample_screens, key, report)
+        for sup in bundle.supplemental_diagnostics:
+            self.supplemental_sampling_diagnostics.append(dict(sup))
+            sup_meta = {k: v for k, v in sup.items() if k != 'public_log_text'}
+            self._event('sampling_diagnostic_supplement_imported', **sup_meta)
 
         for raw_row in bundle.job_rows:
             row = dict(raw_row)
@@ -465,6 +468,7 @@ class Run:
             imported_qualities=imported_qualities,
             imported_measures=imported_measures,
             imported_samples=len(bundle.sample_screens),
+            imported_supplemental_diagnostics=len(bundle.supplemental_diagnostics),
             imported_weight_rejections=len(bundle.weight_rejections),
             skipped_receipts=list(bundle.skipped_receipts),
             rescore_summary=list(bundle.rescore_summary),
@@ -1365,7 +1369,13 @@ class Run:
                 challenge=dict(milestone=mark,stage=stage,role=role)
                 obs=self.develop('develop_quality',self.engines[chosen.engine],sample=challenge,sample_build=chosen.build)
                 report['receipts'].append(obs['evidence']);data=obs['data']
-                if obs['status']!='sampled': return report
+                if obs['status']!='sampled':
+                    report['status']=obs['status']
+                    for diag_key in ('phase','failure_type','timeout_seconds','observed_samples','error_summary','error_artifact'):
+                        if diag_key in data and data[diag_key] is not None:
+                            report[diag_key]=data[diag_key]
+                    self._event('milestone_sampling',engine=chosen.engine,build=chosen.build,milestone=mark,**report)
+                    return report
                 if role=='reference': reference=obs['evidence']
                 else:
                     need(data['reference']==reference and data['decision'] in ('pass','inconclusive','different'),
@@ -1581,6 +1591,7 @@ class Run:
         active = None
         background = None
         synchronous_worker = Event()
+        worker_last_done = 0.0
         worker_routes = OPS | {'develop_screen','develop_stress','confirm_performance','confirm_cold_build','diagnostic_submit'}
         sync_worker_routes = worker_routes | {'finish_exploration'}
 
@@ -1588,7 +1599,7 @@ class Run:
             return {k: v for k, v in job_row.items() if k not in {'lock', 'cond', 'cancel'}}
 
         def execute(op, args):
-            nonlocal active, background
+            nonlocal active, background, worker_last_done
             if op in {'job_status','job_cancel'} and self.scoring:
                 need(set(args) == {'job'} and type(args['job']) is str and args['job'] in jobs, 'unknown segment job')
                 job = jobs[args['job']]
@@ -1606,7 +1617,14 @@ class Run:
                     return 200, cached
                 return 409, dict(status='worker_busy', job=active,
                                  error='uncached artifact reads share the Worker channel; retry after the active job settles')
-            if busy and op not in {'candidate_submit', 'workspace_status'} and op not in HISTORY_OPS:
+            concurrent_host_ops = {
+                'candidate_submit', 'workspace_status', 'python_syntax_check',
+                'facts', 'harness_status', 'harness_asset_read',
+                'research_search', 'research_fetch', 'research_paper',
+                'research_repo', 'research_read', 'research_reuse',
+                'asset_fetch', 'dependency_fetch',
+            }
+            if busy and op not in concurrent_host_ops and op not in HISTORY_OPS:
                 return 409, dict(status='worker_busy', job=active)
             if op == 'submit_job' and self.scoring:
                 need(set(args) == {'operation','arguments'} and type(args['operation']) is str and args['operation'] in
@@ -1637,6 +1655,8 @@ class Run:
                         status, result = 500, dict(error=type(exc).__name__)
                         detail = exception_details(exc)
                     finally:
+                        nonlocal worker_last_done
+                        worker_last_done = monotonic()
                         with job['cond']:
                             job.update(status='settled' if 200 <= status < 300 else 'failed', http_status=status,
                                        result=result, stop_requested=job['cancel'].is_set())
@@ -1644,6 +1664,7 @@ class Run:
                         if audit is not None:
                             audit(event='background_finished',tool=name,job=job['job'],status=status,
                                   duration_ms=round((monotonic()-start)*1000),**detail)
+                        worker_last_done = monotonic()
 
                 background = Thread(target=execute_job, name=f'level3-worker-{active}')
                 try:
@@ -1660,6 +1681,8 @@ class Run:
             try:
                 return self._rpc(op, args, segment, parent)
             finally:
+                if op in sync_worker_routes:
+                    worker_last_done = monotonic()
                 synchronous_worker.clear()
         def refused(op, exc):
             self._event('tool_refused', tool=op, error=type(exc).__name__)
@@ -1725,6 +1748,7 @@ class Run:
             return synchronous_worker.is_set() or (job_thread is not None and job_thread.is_alive())
 
         dispatch.worker_active = worker_active
+        dispatch.worker_last_done = lambda: worker_last_done
         try:
             yield dispatch
         finally:
@@ -1959,16 +1983,16 @@ class Run:
             need(not args, 'facts takes no arguments')
             if isinstance(self.research, WebResearch):
                 ops_guide = {
-                    'research_search': '{query, count? (1..50), cached?}',
-                    'research_fetch': '{url} (fetches public HTTP/HTTPS URL and returns page 1 directly)',
+                    'research_search': '{query, count? (1..50), provider?: "auto"|"exa"|"github"|"arxiv"|"deepseek", category?, include_text?, github_type?: "code"|"issues"|"prs"|"repositories"|"commits", cached?}',
+                    'research_fetch': '{url} (fetches public HTTP/HTTPS URL and returns page 1 directly; paginate via research_read)',
                     'research_paper': '{arxiv_id, format?: "auto"|"tex"|"html"} (fetches arXiv TeX/HTML full text and returns page 1; paginate via research_read)',
                     'research_read': '{identity, offset} (only call when next_offset is non-null)',
                     'research_reuse': '{kind: original|technology_transfer|upstream_patch, paths, url?, revision?, license?, identity?}',
                 }
                 if self.assets is not None:
                     ops_guide['research_repo'] = (
-                        '{repo: "owner/name", commit: "<40-hex-sha>", subpath?} '
-                        '(fetches public GitHub tree at exact commit, persists across segments, and stages under /scratch/refs/repos/<slug>)'
+                        '{repo: "owner/name", commit?: "<40-hex-sha or branch/tag>", ref?: "<branch/tag>", subpath?} '
+                        '(fetches public GitHub tree, resolves branch/tag to exact commit SHA, persists across segments, and stages under /scratch/refs/repos/<slug>)'
                     )
                     ops_guide['asset_fetch'] = (
                         '{kind: "pypi", name, version} | {kind: "huggingface", repo, revision?, paths?} '
@@ -1976,6 +2000,8 @@ class Run:
                     )
                 research_guide = dict(
                     scope=WEB_SCOPE, live_web=True, cached_available=self.research.cache is not None,
+                    concurrent_with_gpu_jobs=True,
+                    providers=['auto', 'exa', 'github', 'arxiv', 'deepseek'],
                     operations=ops_guide,
                 )
             elif self.research is not None:
@@ -2009,6 +2035,10 @@ class Run:
                     ],
                     harness_versions=list(self.lineage.catalogue()),
                     history_archive=self.history.summary(),
+                    **({'sampling_screens': [
+                        dict(engine=k[0], build=k[1], milestone=k[2], **v)
+                        for k, v in sorted(self.sample_screens.items())
+                    ]} if self.sample_screens else {}),
                     **({'inherited_evidence': self.inherited_evidence_summary}
                        if self.inherited_evidence_summary is not None else {}),
                     **({'external_protocol_change_notice': self.protocol_change_notice}
@@ -2058,12 +2088,20 @@ class Run:
                             build_args={'build_type': 'Release|RelWithDebInfo', 'jobs': '1..16'},
                             cmake_editable=True,
                             error_diagnostics='failed develop_build returns error_summary and error_artifact (read full sanitized log via artifact_query view="read")',
+                            sampling_diagnostics='incomplete milestone sampling returns phase, failure_type, observed_samples, optional timeout_seconds, error_summary, and error_artifact (read full sanitized log via artifact_query view="read" or history_artifact_read)',
                         ),
                         local_helpers=[
-                            'python_syntax_check {engine} | {files}',
+                            'python_syntax_check {engine} | {files} (usable while GPU jobs run)',
                             'workspace_status {parent?} (reports dirty /scratch/work files vs selected parent and workspace_base)',
                             'candidate_submit {..., dry_run:true} (previews changed_files_vs_parent & omitted_dirty_files without registering)',
                         ],
+                        agent_workspace=dict(
+                            native_tools=['git', 'curl', 'wget', 'python3', 'pip3', 'rg', 'pdftotext', 'jq'],
+                            public_internet='enabled via configured egress proxy (private/internal networks blocked; HF_ENDPOINT and PIP_INDEX_URL preconfigured)'
+                            if os.environ.get('EE_PI_EGRESS_PROXY', '').strip()
+                            else 'host broker only',
+                            research_concurrency='research_*, asset_fetch, history_*, workspace_status, candidate_submit, python_syntax_check, and facts run independently while GPU jobs are active',
+                        ),
                         background_jobs=dict(
                             submit='submit_job {operation, arguments}',
                             wait='job_wait {job, timeout_seconds?} (event-driven terminal completion wait; prefer over sleep polling)',
@@ -2086,8 +2124,8 @@ class Run:
                              'reviewed_public_cache' if self.research else None,
                              research_guide=research_guide)
         if op == 'research_repo' and isinstance(self.research, WebResearch):
-            need(self.assets is not None and {'repo', 'commit'} <= set(args) <= {'repo', 'commit', 'subpath'},
-                 'research_repo requires {repo, commit, subpath?}')
+            need(self.assets is not None and {'repo'} <= set(args) <= {'repo', 'commit', 'ref', 'subpath'},
+                 'research_repo requires {repo, commit?, ref?, subpath?}')
             result = self.research.repo(**args, artifact_store=self.assets)
             self._event(op, request_sha256=digest(canonical(args)), response_sha256=digest(canonical(result)),
                         identity=result.get('identity'), slug=result.get('slug'))

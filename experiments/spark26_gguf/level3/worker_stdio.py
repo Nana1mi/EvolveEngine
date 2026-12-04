@@ -196,6 +196,7 @@ class EngineeringWorker(NativeWorker):
         self.artifacts = DevelopmentArtifacts()
         self.published_diagnostics = set()
         self.published_build_logs = set()
+        self.published_sampling_logs = set()
         self.profile_timing = profile_timing
         self.profiles = {}
         cache_dir = Path('/var/tmp/ee-l3-host-asset-cache') if host_asset_cache is None else Path(host_asset_cache)
@@ -223,6 +224,13 @@ class EngineeringWorker(NativeWorker):
             self.artifacts.publish(log_path, kind='build_log',
                                    label='build ' + build_ev[:12] + ' log', expected=expected)
             self.published_build_logs.add(build_ev)
+        sampling_lane = getattr(self, 'sampling_lane', None)
+        for sample_ev, (log_path, expected) in getattr(sampling_lane, 'error_logs', {}).items():
+            if sample_ev in self.published_sampling_logs:
+                continue
+            self.artifacts.publish(log_path, kind='sampling_error_log',
+                                   label='sampling ' + sample_ev[:12] + ' error log', expected=expected)
+            self.published_sampling_logs.add(sample_ev)
         return self.artifacts.query(**args)
 
     def profile(self, engine, build, cap, workload):

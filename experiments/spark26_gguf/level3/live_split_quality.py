@@ -40,6 +40,7 @@ BF16_OVERLAY_CHANGES = frozenset({
     'evolveengine/v3_level3_gb10.py',
     'evolveengine/v3_level3_long_ctx.py',
     'evolveengine/v3_level3_run.py',
+    'evolveengine/v3_level3_sampling_lane.py',
     'evolveengine/v3_level3_scoring.py',
     'evolveengine/v3_level3_source.py',
     'evolveengine/v3_level3_startup.py',

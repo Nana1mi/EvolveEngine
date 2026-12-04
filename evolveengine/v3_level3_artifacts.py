@@ -63,7 +63,7 @@ class DevelopmentArtifacts:
     def publish(self, path, *, kind, label, expected=None):
         """Only trusted host callers choose paths. Hash once, then bind each read to this inode."""
         path = Path(path)
-        _check(kind in ('nsys_sqlite','nsys_rep','diagnostic_stdout','diagnostic_stderr','build_log','harness_asset')
+        _check(kind in ('nsys_sqlite','nsys_rep','diagnostic_stdout','diagnostic_stderr','build_log','sampling_error_log','harness_asset')
                and isinstance(label,str) and 0 < len(label) <= 160, 'invalid artifact description')
         before = path.lstat()
         _check(stat.S_ISREG(before.st_mode) and path.resolve(strict=True) == path.absolute(),

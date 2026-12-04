@@ -10,8 +10,8 @@ import {
   Section, UnifiedDiffView, W5ComparisonCard, statusStyle,
 } from './components'
 import {
-  compact, duration, has, num, pct, ratioKeysFor, short, words,
-  type CandidateDetail, type ContextPoint, type EventRow, type HarnessData,
+  compact, duration, has, num, pct, ratioKeysFor, short, tierLabel, tierTone, words,
+  type CandidateDetail, type CertificationTier, type ContextPoint, type EventRow, type HarnessData,
   type ResearchData, type Snapshot, type TraceResponse, type WaterfallData,
 } from './model'
 
@@ -64,13 +64,18 @@ export function CandidateDetailView({ runId, engine, snapshot, onBack, onSelectE
             <div className="eyebrow">CANDIDATE INVESTIGATION · ID-CORRELATED EVIDENCE</div>
             <h2>Engine E{data.iteration ?? '?'} <code className="mono hash-inline">{short(data.engine)}</code></h2>
             <div className="inline-badges" style={{ marginTop: 8 }}>
-              {summary ? (
+              {(() => {
+                const cTier: CertificationTier = summary?.certification_tier ?? (data.points.length ? 'provisional' : 'unmeasured')
+                return <Badge tone={tierTone[cTier]}>{tierLabel[cTier]}</Badge>
+              })()}
+              {summary && (
                 <Badge tone={statusStyle(summary.status)}>
                   {words(summary.status)} · {summary.pairs}/{summary.minimum_pairs} pairs
                 </Badge>
-              ) : <Badge>Unmeasured</Badge>}
-              {summary && !summary.ci_available && <Badge tone="warn">单点/不足 6 组 · 仅展示比值</Badge>}
-              {summary?.ci_available && <Badge tone="good">95% CI 已收敛计算</Badge>}
+              )}
+              {summary?.ci_available && <Badge tone="good">95% CI 已收敛计算 (≥6 pairs)</Badge>}
+              {summary && !summary.ci_available && summary.interval_kind === 'range' && <Badge tone="tier-blue">多对极值范围 [min, max] ({summary.pairs} pairs)</Badge>}
+              {summary && !summary.interval_kind && <Badge tone="warn">单点暂定比值 · Pair 1</Badge>}
               {latestQual && <Badge tone={statusStyle(latestQual.status ?? '')}>Quality: {words(latestQual.status)}</Badge>}
               {data.parent && (
                 <button className="pill-link mono" onClick={() => onSelectEngine(data.parent!)}>
@@ -156,7 +161,7 @@ export function CandidateDetailView({ runId, engine, snapshot, onBack, onSelectE
                       <th>Scene / Sub-metric</th>
                       <th>Weight</th>
                       <th>Ratio vs E0</th>
-                      <th>95% CI (≥6 pairs)</th>
+                      <th>{summary?.ci_available ? '95% CI (≥6 pairs)' : summary?.interval_kind === 'range' ? 'Range [min, max]' : 'Interval'}</th>
                       <th>Floor</th>
                       <th>Status</th>
                     </tr>
@@ -164,7 +169,7 @@ export function CandidateDetailView({ runId, engine, snapshot, onBack, onSelectE
                   <tbody>
                     {rKeys.map(k => {
                       const val = summary?.scene_ratios?.[k] ?? latestPoint.ratios[k]
-                      const ci = summary?.ci_available ? summary.intervals?.[k] : undefined
+                      const ci = summary?.interval_kind ? summary.intervals?.[k] : undefined
                       const floor = data.scoring?.scene_floors?.[k]
                       const weight = data.scoring?.weight_percent?.[k]
                       const bad = summary?.below_floor.includes(k) || (floor !== undefined && has(val) && val < floor)

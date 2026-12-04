@@ -24,6 +24,159 @@ class InheritedEvidenceTamperError(ValueError):
     """Raised when an archived prior run contains tampered or conflicting cryptographic evidence."""
 
 
+SUPPLEMENTAL_DIAGNOSTICS_SCHEMA = 'level3-supplemental-sampling-diagnostics-v1'
+_SAMPLING_DIAG_KEYS = (
+    'status',
+    'phase',
+    'failure_type',
+    'timeout_seconds',
+    'observed_samples',
+    'error_summary',
+    'error_artifact',
+    'supplemental_diagnostic',
+    'supplemental_from_run',
+    'supplemental_sha256',
+)
+_MAX_SUPPLEMENTAL_FILE_BYTES = 1 << 20
+_MAX_SUPPLEMENTAL_LOG_BYTES = 32 * 1024
+
+
+def _merge_sample_screen(screens: dict, key: tuple, report: dict) -> None:
+    """Merge sampling screen records without ever downgrading a rejection or laundering an attempt."""
+    existing = screens.get(key)
+    if existing is None:
+        screens[key] = dict(report)
+        return
+    old_dec = existing.get('decision')
+    new_dec = report.get('decision')
+    if old_dec == 'different':
+        return
+    if new_dec == 'different':
+        screens[key] = dict(report)
+        return
+    if old_dec == 'incomplete' and new_dec == 'incomplete':
+        merged = dict(existing)
+        receipts = list(existing.get('receipts') or [])
+        for r in report.get('receipts') or []:
+            if r not in receipts:
+                receipts.append(r)
+        merged['receipts'] = receipts
+        for k in _SAMPLING_DIAG_KEYS:
+            if k in report and report[k] is not None and (k not in merged or merged[k] is None or report.get('supplemental_diagnostic')):
+                merged[k] = report[k]
+        screens[key] = merged
+        return
+    if old_dec in (None, 'incomplete') and new_dec in ('pass', 'inconclusive'):
+        screens[key] = dict(report)
+
+
+def _load_supplemental_diagnostics(root: Path, run_id: str, run_receipts: dict, *, strict_tamper: bool = True) -> list[dict]:
+    """Verify optional read-only supplemental sampling diagnostics bound to immutable historical receipts."""
+    candidates = [_run_subdir(root) / 'supplemental-diagnostics.json']
+    if candidates[0].parent != root:
+        candidates.append(root / 'supplemental-diagnostics.json')
+    target = None
+    for cand in candidates:
+        if cand.is_symlink():
+            if strict_tamper:
+                raise InheritedEvidenceTamperError(f'{run_id}: supplemental-diagnostics.json is a symlink')
+            return []
+        if cand.is_file():
+            target = cand
+            break
+    if target is None:
+        return []
+    try:
+        raw = target.read_bytes()
+    except OSError as exc:
+        if strict_tamper:
+            raise InheritedEvidenceTamperError(f'{run_id}: unreadable supplemental-diagnostics.json') from exc
+        return []
+    if len(raw) > _MAX_SUPPLEMENTAL_FILE_BYTES:
+        if strict_tamper:
+            raise InheritedEvidenceTamperError(f'{run_id}: supplemental-diagnostics.json exceeds size cap')
+        return []
+    try:
+        doc = json.loads(raw.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError) as exc:
+        if strict_tamper:
+            raise InheritedEvidenceTamperError(f'{run_id}: invalid JSON in supplemental-diagnostics.json') from exc
+        return []
+    if not isinstance(doc, dict) or doc.get('schema') != SUPPLEMENTAL_DIAGNOSTICS_SCHEMA or not isinstance(doc.get('entries'), list):
+        if strict_tamper:
+            raise InheritedEvidenceTamperError(f'{run_id}: invalid supplemental-diagnostics.json schema')
+        return []
+
+    verified: list[dict] = []
+    for idx, entry in enumerate(doc['entries']):
+        def _fail(msg: str):
+            if strict_tamper:
+                raise InheritedEvidenceTamperError(f'{run_id}: supplemental diagnostic #{idx}: {msg}')
+        if not isinstance(entry, dict):
+            _fail('entry is not a dict')
+            continue
+        ev = entry.get('evidence')
+        orig_sha = entry.get('original_receipt_sha256')
+        if not (_is_hex64(ev) and _is_hex64(orig_sha)):
+            _fail('invalid evidence or original_receipt_sha256')
+            continue
+        wr = run_receipts.get(ev)
+        if wr is None:
+            _fail(f'evidence {ev} not found in immutable trajectory')
+            continue
+        actual_sha = digest(canonical(asdict(wr)))
+        if actual_sha != orig_sha:
+            _fail(f'original_receipt_sha256 mismatch for {ev}')
+            continue
+        ch = wr.data.get('challenge') if isinstance(wr.data, dict) else None
+        if wr.operation != 'develop_quality' or wr.status != 'insufficient_evidence' or not isinstance(ch, dict) or wr.build is None:
+            _fail(f'receipt {ev} is not an insufficient_evidence sampling receipt')
+            continue
+        if entry.get('engine') != wr.engine or entry.get('build') != wr.build or entry.get('milestone') != ch.get('milestone'):
+            _fail(f'engine/build/milestone mismatch for {ev}')
+            continue
+        pub_text = entry.get('public_log_text')
+        err_art = entry.get('error_artifact')
+        if not isinstance(pub_text, str) or len(pub_text.encode('utf-8')) > _MAX_SUPPLEMENTAL_LOG_BYTES or not _is_hex64(err_art):
+            _fail(f'invalid public_log_text or error_artifact for {ev}')
+            continue
+        if digest(pub_text.encode('utf-8')) != err_art:
+            _fail(f'public_log_text digest does not match error_artifact for {ev}')
+            continue
+        phase = entry.get('phase')
+        failure_type = entry.get('failure_type')
+        observed_samples = entry.get('observed_samples')
+        error_summary = entry.get('error_summary')
+        timeout_seconds = entry.get('timeout_seconds')
+        if (not isinstance(phase, str) or not phase
+                or not isinstance(failure_type, str) or not failure_type
+                or type(observed_samples) is not int or observed_samples < 0
+                or not isinstance(error_summary, str) or not error_summary
+                or (timeout_seconds is not None and (type(timeout_seconds) is not int or timeout_seconds <= 0))):
+            _fail(f'malformed diagnostic fields for {ev}')
+            continue
+        norm = dict(
+            evidence=ev,
+            original_receipt_sha256=orig_sha,
+            engine=wr.engine,
+            build=wr.build,
+            milestone=ch['milestone'],
+            status='insufficient_evidence',
+            phase=phase,
+            failure_type=failure_type,
+            observed_samples=observed_samples,
+            error_summary=error_summary,
+            error_artifact=err_art,
+            public_log_text=pub_text,
+            from_run=run_id,
+            entry_sha256=digest(canonical(entry)),
+        )
+        if timeout_seconds is not None:
+            norm['timeout_seconds'] = timeout_seconds
+        verified.append(norm)
+    return verified
+
+
 def _is_hex64(value) -> bool:
     return type(value) is str and len(value) == 64 and all(c in '0123456789abcdef' for c in value)
 
@@ -75,6 +228,7 @@ class InheritedEvidenceBundle:
     skipped_receipts: list[dict] = field(default_factory=list)
     rescore_summary: list[dict] = field(default_factory=list)
     preferred_builds: dict = field(default_factory=dict)  # engine_id -> build WorkerResult
+    supplemental_diagnostics: list[dict] = field(default_factory=list)
 
 
 def _reconstruct_worker_result(obj: dict):
@@ -151,6 +305,8 @@ def load_inherited_evidence(
         bundle.prior_runs.append(run_id)
         bundle.weight_rejections.update(_read_weight_rejections(root))
         run_orig_jobs: list[dict] = []
+        run_receipts: dict[str, object] = {}
+        run_sampling_refs: dict[tuple, str] = {}
 
         with closing(_open_ro_sqlite(db_path)) as db:
             if db is None:
@@ -253,10 +409,10 @@ def load_inherited_evidence(
                             receipts=list(ev.get('receipts') or []),
                             inherited_from_run=run_id,
                         )
-                        # Preserve earliest/authoritative failure; never overwrite a 'different' rejection with 'pass'
-                        existing = bundle.sample_screens.get(key)
-                        if existing is None or (existing.get('decision') != 'different' and decision == 'different'):
-                            bundle.sample_screens[key] = report
+                        for dk in _SAMPLING_DIAG_KEYS:
+                            if dk in ev and ev[dk] is not None:
+                                report[dk] = ev[dk]
+                        _merge_sample_screen(bundle.sample_screens, key, report)
 
             # 5. Validate & import each settled WorkerResult
             for wr, _ev in settled_order:
@@ -312,24 +468,54 @@ def load_inherited_evidence(
                     run_orig_jobs.append(dict(asdict(wr)))
 
                 elif wr.operation == 'develop_quality':
-                    # Preserve standalone milestone sampling receipts (challenge != None) too
+                    # Preserve standalone milestone sampling receipts (challenge != None),
+                    # including insufficient_evidence failures so incomplete looks are never lost or laundered.
                     if wr.data.get('challenge') is not None:
-                        if wr.status == 'sampled' and wr.build is not None:
+                        if wr.status in ('sampled', 'insufficient_evidence') and wr.build is not None:
                             bundle.receipts[wr.evidence] = wr
                             bundle.receipt_meta[wr.evidence] = dict(from_run=run_id, original_scoring=orig_scoring_ver, sha256=wr_sha)
+                            run_receipts[wr.evidence] = wr
                             ch = wr.data['challenge']
-                            if (ch.get('role') == 'trial' and isinstance(ch.get('milestone'), str)
+                            bundle.job_rows.append(dict(
+                                asdict(wr),
+                                node_ms=0,
+                                reserved_ms=0,
+                                original_node_ms=wr.node_ms,
+                                sampling_challenge=ch,
+                                inherited=True,
+                                inherited_from_run=run_id,
+                                original_scoring_version=orig_scoring_ver,
+                            ))
+                            run_orig_jobs.append(dict(asdict(wr)))
+                            mark = ch.get('milestone') if isinstance(ch, dict) else None
+                            stage = ch.get('stage') if isinstance(ch, dict) else None
+                            role = ch.get('role') if isinstance(ch, dict) else None
+                            if wr.status == 'sampled' and role == 'reference' and isinstance(mark, str):
+                                run_sampling_refs[(wr.engine, wr.build, mark, stage)] = wr.evidence
+                            elif (wr.status == 'sampled' and role == 'trial' and isinstance(mark, str)
                                     and wr.data.get('decision') in ('pass', 'inconclusive', 'different')):
-                                key = (wr.engine, wr.build, ch['milestone'])
-                                existing = bundle.sample_screens.get(key)
-                                dec = wr.data['decision']
-                                if existing is None or (existing.get('decision') != 'different' and dec == 'different'):
-                                    bundle.sample_screens[key] = dict(
-                                        protocol='milestone-sampling-two-look-v1',
-                                        decision=dec,
-                                        receipts=[r for r in (wr.data.get('reference'), wr.evidence) if isinstance(r, str)],
-                                        inherited_from_run=run_id,
-                                    )
+                                key = (wr.engine, wr.build, mark)
+                                _merge_sample_screen(bundle.sample_screens, key, dict(
+                                    protocol=wr.data.get('protocol') or 'milestone-sampling-two-look-v1',
+                                    status='sampled',
+                                    decision=wr.data['decision'],
+                                    receipts=[r for r in (wr.data.get('reference'), wr.evidence) if isinstance(r, str)],
+                                    inherited_from_run=run_id,
+                                ))
+                            elif wr.status == 'insufficient_evidence' and isinstance(mark, str):
+                                key = (wr.engine, wr.build, mark)
+                                ref_ev = run_sampling_refs.get((wr.engine, wr.build, mark, stage))
+                                report = dict(
+                                    protocol=wr.data.get('protocol') or 'milestone-sampling-two-look-v1',
+                                    status='insufficient_evidence',
+                                    decision='incomplete',
+                                    receipts=[r for r in (ref_ev, wr.evidence) if isinstance(r, str)],
+                                    inherited_from_run=run_id,
+                                )
+                                for dk in _SAMPLING_DIAG_KEYS:
+                                    if dk in wr.data and wr.data[dk] is not None:
+                                        report[dk] = wr.data[dk]
+                                _merge_sample_screen(bundle.sample_screens, key, report)
                         continue
                     if wr.status != 'valid' or wr.build is None:
                         continue
@@ -447,6 +633,28 @@ def load_inherited_evidence(
                         job_row['performance'] = comparison
                     bundle.job_rows.append(job_row)
                     run_orig_jobs.append(dict(job_row))
+
+        for sup in _load_supplemental_diagnostics(root, run_id, run_receipts, strict_tamper=strict_tamper):
+            bundle.supplemental_diagnostics.append(sup)
+            key = (sup['engine'], sup['build'], sup['milestone'])
+            sup_report = dict(
+                protocol='milestone-sampling-two-look-v1',
+                status='insufficient_evidence',
+                decision='incomplete',
+                receipts=[sup['evidence']],
+                inherited_from_run=run_id,
+                phase=sup['phase'],
+                failure_type=sup['failure_type'],
+                observed_samples=sup['observed_samples'],
+                error_summary=sup['error_summary'],
+                error_artifact=sup['error_artifact'],
+                supplemental_diagnostic=True,
+                supplemental_from_run=run_id,
+                supplemental_sha256=sup['entry_sha256'],
+            )
+            if 'timeout_seconds' in sup:
+                sup_report['timeout_seconds'] = sup['timeout_seconds']
+            _merge_sample_screen(bundle.sample_screens, key, sup_report)
 
         raw_jobs_by_run[run_id] = run_orig_jobs
 

@@ -8,6 +8,7 @@ import base64
 from dataclasses import dataclass
 import hmac
 import json
+import os
 from pathlib import Path
 import re
 import secrets
@@ -78,6 +79,7 @@ class Gateway:
         self.stop_reason=stop_reason
         self.audit=audit
         self.active_tool=None
+        self._worker_last_active=0.0
         self.sequence=0
         self.audit_failed=False
 
@@ -101,8 +103,17 @@ class Gateway:
 
     def stalled_tool(self, seconds):
         active=self.active_tool
-        return bool(active and time.monotonic()-active[1] >= seconds and
-                    not getattr(self.handler, 'worker_active', lambda: False)())
+        if not active:
+            return False
+        now=time.monotonic()
+        if getattr(self.handler, 'worker_active', lambda: False)():
+            self._worker_last_active=now
+            return False
+        last_done=getattr(self.handler, 'worker_last_done', lambda: 0.0)()
+        if not isinstance(last_done, (int, float)) or isinstance(last_done, bool):
+            last_done=0.0
+        since=max(active[1], self._worker_last_active, last_done)
+        return now-since >= seconds
 
     def dispatch(self,path,raw,auth):
         if path=='/v1/chat/completions':
@@ -192,7 +203,18 @@ class Relay:
             self.model_reply_limit = gateway.provider.sse_byte_limit(limits.per_turn_output)
             self.binary_replies = True
             relay_options = [str(limits.request_bytes), str(self.model_reply_limit), str(self.model_socket_idle_seconds)]
-        args=['docker','run','--rm','-i',*launch(bridge_name),'--read-only','--mount',ro(volume,'/gate','volume',True),
+        bridge_opts = launch(bridge_name)
+        egress_net = os.environ.get('EE_PI_EGRESS_NETWORK', '').strip()
+        egress_proxy = os.environ.get('EE_PI_EGRESS_PROXY', '').strip()
+        egress_env = []
+        if egress_net or egress_proxy:
+            need(bool(re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', egress_net)) and egress_net not in {'host', 'none'},
+                 'invalid Pi egress network')
+            m_proxy = re.fullmatch(r'([A-Za-z0-9_.-]{1,128}):([1-9][0-9]{0,4})', egress_proxy)
+            need(m_proxy is not None and 1 <= int(m_proxy.group(2)) <= 65535, 'invalid Pi egress proxy')
+            bridge_opts[bridge_opts.index('--network') + 1] = egress_net
+            egress_env = ['-e', f'EE_RELAY_EGRESS_PROXY={egress_proxy}']
+        args=['docker','run','--rm','-i',*bridge_opts,*egress_env,'--read-only','--mount',ro(volume,'/gate','volume',True),
               '--mount',ro(HERE/'v3_relay.py','/opt/relay.py'),image,'python','-B','-u','/opt/relay.py',*relay_options]
         self.err=tempfile.TemporaryFile();self.proc=subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=self.err)
         self.thread=Thread(target=self._serve,daemon=True);self.thread.start()
