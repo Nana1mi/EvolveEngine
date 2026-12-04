@@ -89,6 +89,14 @@ def fixture(root):
 
 
 class Fp8LiveAdmissionTests(TestCase):
+    def test_fp8_sampling_refuses_identical_arms(self):
+        from evolveengine.v3_level3_sampling_lane import SamplingLane
+
+        reference = {'0': [[17], [18]]}
+        self.assertFalse(SamplingLane(None, None, fp8_inputs=()).independent_draws(reference, reference.copy()))
+        self.assertTrue(SamplingLane(None, None, fp8_inputs=()).independent_draws(reference, {'0': [[18], [17]]}))
+        self.assertTrue(SamplingLane(None, None).independent_draws(reference, reference.copy()))
+
     def test_audit_admits_only_fresh_fp8_and_binds_calibration(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)

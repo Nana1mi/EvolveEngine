@@ -317,9 +317,10 @@ def system_for(config):
                            'Save the current Engine, research, Hypotheses, Harness and any WIP before a handoff.')
                   .replace('can rank. Before delivery, use confirm_cold_build on the chosen eligible Engine, then recheck',
                            'can rank. For independent verification, use confirm_cold_build on an eligible Engine, then recheck'))
-        prompt += ('\nFor a Node dependency, call dependency_fetch {name,version}. Add {name,version,identity} entries to '
-                   'deps/npm-lock.json in the Harness, including explicit transitive dependencies. The next segment '
-                   'receives a read-only node_modules reconstructed from pinned public tarballs. Package install scripts do not run.')
+        if not is_fp8:
+            prompt += ('\nFor a Node dependency, call dependency_fetch {name,version}. Add {name,version,identity} entries to '
+                       'deps/npm-lock.json in the Harness, including explicit transitive dependencies. The next segment '
+                       'receives a read-only node_modules reconstructed from pinned public tarballs. Package install scripts do not run.')
     if is_fp8:
         prompt = (prompt
             .replace('Spark-X2.6-1.7B GGUF Q8_0', 'the registered Spark-X2.6-1.7B FP8 safetensors checkpoint')

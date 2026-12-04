@@ -237,6 +237,9 @@ class SamplingLane:
         need([r['case'] for r in rows] == list(stats.CASES) and all(r['kind'] == 'sampling' for r in rows), 'missing independent draws')
         return stats.checked_samples({str(r['case']): r['sequences'] for r in rows})
 
+    def independent_draws(self, reference, trial):
+        return self.fp8_inputs is None or reference != trial
+
     def _publish_failure(self, root, *, role, exc, service_name):
         observer_stdout = _read_tail_bytes(root / 'observer.stdout', 4 << 20)
         observer_stderr = _read_tail_bytes(root / 'observer.stderr', 256 << 10)
@@ -292,7 +295,11 @@ class SamplingLane:
             if ref is None:
                 data.update(decision='reference')
             else:
-                refroot = self.records[ref.evidence][1]; test = stats.compare(self.samples(refroot), draws, alpha=stats.ALPHA)
+                refroot = self.records[ref.evidence][1]
+                reference_draws = self.samples(refroot)
+                if not self.independent_draws(reference_draws, draws):
+                    raise ObservationUnavailable('identical FP8 sampling arms; independent draws not verified')
+                test = stats.compare(reference_draws, draws, alpha=stats.ALPHA)
                 need(binding['service_id'] != ref.data['service'] and binding['start_ns'] >= ref.data['end_ns'], 'sampling arms overlap')
                 data.update(decision=stats.decision(test), reference=ref.evidence, test=test)
             data.update(service=binding['service_id'], end_ns=binding['end_ns']); status = 'sampled'
@@ -317,7 +324,11 @@ class SamplingLane:
         if saved != result or file_sha256(root / 'result.json') != result.evidence or any(file_sha256(root / k) != v for k, v in files.items()):
             return False
         if result.status == 'sampled' and result.data['challenge']['role'] == 'trial':
-            ref = self.records[result.data['reference']]; test = stats.compare(self.samples(ref[1]), self.samples(root), alpha=stats.ALPHA)
+            ref = self.records[result.data['reference']]
+            reference_draws, trial_draws = self.samples(ref[1]), self.samples(root)
+            if not self.independent_draws(reference_draws, trial_draws):
+                return False
+            test = stats.compare(reference_draws, trial_draws, alpha=stats.ALPHA)
             return self.verify(ref[0]) and test == result.data['test'] and stats.decision(test) == result.data['decision']
         if result.status == 'insufficient_evidence' and 'error_artifact' in result.data:
             pub = root / 'sampling.public-log.txt'

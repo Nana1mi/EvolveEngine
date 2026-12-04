@@ -23,7 +23,8 @@ def main():
     else:
         raise RuntimeError('no candidate health witness')
     batch = plan['batch_size']
-    for case, prefix in plan['cases'].items():
+    for case in sorted(plan['cases'], key=int):
+        prefix = plan['cases'][case]
         sequences = []
         for start in range(0, plan['samples'], batch):
             rids = [uuid4().hex for _ in range(min(batch, plan['samples'] - start))]
