@@ -23,7 +23,7 @@ These pins identify the public research target. The eventual run registration bi
 
 ## Regression result
 
-On December 5, 2026, the Linux ARM64 `.216` node ran `python -m unittest discover -s tests -v` with `CUDA_VISIBLE_DEVICES=''` on a clean extraction of the committed tree at `da087efd6e4b7162dc5f0a6319d6faf94fb3c2d5`. **579 discovered, 559 passed, 20 skipped, 0 failures.** The disabled and unavailable integration fixtures are outside this CPU result.
+On December 5, 2026, the Linux ARM64 `.216` node ran `python -m unittest discover -s tests -v` with `CUDA_VISIBLE_DEVICES=''`. The suite ran on clean extracts of `da087efd6e4b7162dc5f0a6319d6faf94fb3c2d5` and `0add09960a3c0f6897e3a97b97b32c8f14ee35f5`, which includes the revised FP8 system prompt. Both runs reported **579 discovered, 559 passed, 20 skipped, 0 failures**. The rerun verified the source archive SHA-256 on the test node. The disabled and unavailable integration fixtures are outside this CPU result.
 
 ## Hardware evidence and release gates
 
