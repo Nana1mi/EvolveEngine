@@ -129,6 +129,8 @@ class Fp8LiveAdmissionTests(TestCase):
                 self.assertNotIn('GGUF', prompt)
                 self.assertNotIn('all prior and current runs', prompt)
                 self.assertIn('External research is disabled', prompt)
+                self.assertIn('Use the pinned E0 source and evidence collected within this run.', prompt)
+                self.assertNotIn('reviewed public reference cache', prompt)
                 with self.assertRaisesRegex(ValueError, 'fresh E0/H0'):
                     open_config = frozen(root / 'open.json', config | {'research': live.OPEN_RESEARCH})
                     live.audit(frozen(approval_path, plan | {'config_sha256': open_config['sha256']}),
